@@ -120,6 +120,8 @@ export const zh = {
   'picker.rateTooltip': '豆包客户端菜单标示的计费倍率（仅供参考）',
   'picker.empty': '暂无模型倍率信息',
   'picker.rateUnavailable': '--',
+  'picker.remainingCredits': '剩 {count}',
+  'picker.accountCreditsTitle': '当前账号 {account}，剩余额度 {count}',
 
   'stats.title': '会话统计与 Token 用量',
   'stats.sessionsActive': '活跃会话 {count}',
@@ -255,6 +257,8 @@ export const en: Record<DoubaoCardKey, string> = {
   'picker.rateTooltip': 'Billing multiplier shown in the Doubao client menu (display-only)',
   'picker.empty': 'No model multiplier data',
   'picker.rateUnavailable': '--',
+  'picker.remainingCredits': '{count} left',
+  'picker.accountCreditsTitle': 'Current account {account}, {count} credits left',
 
   'stats.title': 'Session stats & token usage',
   'stats.sessionsActive': '{count} active sessions',

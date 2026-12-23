@@ -45,13 +45,14 @@ import {
   resetCatalogStoreForTests,
   resolveClientText,
   setDoubaoCatalogSnapshot,
+  setDoubaoComposerStatusSnapshot,
 } from '../src/client/DoubaoCatalogStore.ts'
 import {
   DoubaoComposerRateControl,
   DoubaoModelOptionLabel,
   type ModelSelectionProjection,
 } from '../src/client/DoubaoRateControls.tsx'
-import { apply, en, translator, zh } from '../src/client/index.ts'
+import { apply, en, MODEL_LABEL_PRIORITY, translator, zh } from '../src/client/index.ts'
 
 const tZh = translator(zh)
 const tEn = translator(en)
@@ -210,6 +211,58 @@ describe('DoubaoModelOptionLabel (conversation.input.model.label)', () => {
     expect(triggerTree.texts.join('')).toBe('Doubao Seed 2.1 Pro')
   })
 
+  it('shows the active account and remaining credits left of the trigger model name', () => {
+    setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
+    setDoubaoComposerStatusSnapshot({ accountLabel: '用户291027', available: 2342 })
+    const triggerTree = inspectTree(
+      DoubaoModelOptionLabel({
+        provider: { id: 'doubao', name: '豆包' },
+        model: { id: '5', name: 'Doubao Seed 2.1 Pro' },
+        placement: 'trigger',
+        selected: true,
+        t: tZh,
+      }),
+    )
+    const joined = triggerTree.texts.join(' ')
+    expect(joined).toContain('用户291027')
+    expect(joined).toContain('剩 2,342')
+    expect(joined).toContain('Doubao Seed 2.1 Pro')
+    const chip = triggerTree.elements.find((el) => el.props.className === 'dbq-picker-account')
+    expect(chip).toBeDefined()
+    expect(String(chip?.props.title ?? '')).toContain('用户291027')
+
+    // Menu/option rows stay chip-free: the capsule belongs to the composer
+    // trigger only.
+    resetHookState()
+    const menuTree = inspectTree(
+      DoubaoModelOptionLabel({
+        provider: { id: 'doubao', name: '豆包' },
+        model: { id: '5', name: 'Doubao Seed 2.1 Pro' },
+        placement: 'menu',
+        selected: false,
+        t: tZh,
+      }),
+    )
+    expect(menuTree.elements.some((el) => el.props.className === 'dbq-picker-account')).toBe(false)
+  })
+
+  it('renders no account chip when the remaining credits are unknown', () => {
+    setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
+    setDoubaoComposerStatusSnapshot({ accountLabel: '豆包账号 1', available: null })
+    const triggerTree = inspectTree(
+      DoubaoModelOptionLabel({
+        provider: { id: 'doubao', name: '豆包' },
+        model: { id: '5', name: 'Doubao Seed 2.1 Pro' },
+        placement: 'trigger',
+        selected: true,
+        t: tZh,
+      }),
+    )
+    const joined = triggerTree.texts.join(' ')
+    expect(joined).toContain('豆包账号 1')
+    expect(joined).not.toContain('剩')
+  })
+
   it('preserves non-Doubao model labels and localized badges cleanly', () => {
     setDoubaoCatalogSnapshot(SAMPLE_CATALOG)
 
@@ -351,7 +404,10 @@ describe('client apply(ctx) slot registrations', () => {
     expect(injectedSlots).toContain('conversation.input.right')
 
     const modelLabelReg = registrations.find((r) => r.options.name === 'conversation.input.model.label')
-    expect(modelLabelReg?.options.priority).toBe(30)
+    expect(modelLabelReg?.options.priority).toBe(MODEL_LABEL_PRIORITY)
+    // Below workbuddy's -105: this slot is single-cell and lowest-priority
+    // renders, so a higher value silently never draws (measured live).
+    expect(MODEL_LABEL_PRIORITY).toBeLessThan(-105)
     expect(modelLabelReg?.component).toBe(DoubaoModelOptionLabel)
     const labelInjected = (modelLabelReg?.options.inject as () => { t: unknown; resolveText?: unknown })()
     expect(typeof labelInjected.t).toBe('function')

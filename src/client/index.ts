@@ -53,6 +53,23 @@ export type DoubaoClientContext = Context & {
 /** Stable browser-plugin name. */
 export const name = 'dsh-connect-doubao-client'
 
+/**
+ * Priority for `conversation.input.model.label`.
+ *
+ * That slot is `single`: it holds ONE cell and renders only its LOWEST
+ * priority registration — losing is silent (the winner draws every row,
+ * the loser is simply never called). Measured on this machine: with
+ * priority 30 the doubao label never rendered at all, because
+ * dsh-connect-workbuddy registers the same cell at -105. -106 steps just
+ * under the lowest known claimant (workbuddy -105, qoder -101, trae -102),
+ * the same explicit-auction pattern those plugins document. Our component
+ * renders foreign providers' rows faithfully (catalog name + published
+ * badge, host placement rules), so winning the cell does not blank other
+ * pickers; it does mean another connector's bespoke decorations yield —
+ * lowering/raising this one number is the whole negotiation.
+ */
+export const MODEL_LABEL_PRIORITY = -106
+
 /** Only the universally available seats; see the module note on the gate. */
 export const inject = ['slots', 'locale']
 
@@ -220,7 +237,7 @@ export function apply(ctx: DoubaoClientContext): void {
           ): () => void
         }).register({
           name: 'conversation.input.model.label',
-          priority: 30,
+          priority: MODEL_LABEL_PRIORITY,
           inject: () => resolveHostText === undefined
             ? { t }
             : { t, resolveText: resolveHostText },

@@ -192,6 +192,31 @@ export const DOUBAO_CARD_CSS = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.dbq-picker-account {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  border-radius: 999px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary, #9aa0a6);
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #e6e8eb) 7%, transparent);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-label-primary, #e6e8eb) 22%, transparent);
+}
+.dbq-picker-account-name {
+  max-width: 9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dbq-picker-account-credits {
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary, #e6e8eb);
+}
 .dbq-picker-rate {
   flex: none;
   display: inline-flex;
