@@ -18,7 +18,10 @@ import type { Context } from '@deepseek-ai/cordis'
 // and declare the `slots` / `locale` services. Whichever host line ships them
 // supplies the augmentation; they are never imported at runtime.
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
+// DSH 0.3 replaced dsh-client-ui-settings-plugins with the plugin manager's
+// client surface, which now declares the plugins.bundle.config /
+// plugins.row.config slots this card registers into.
+import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'

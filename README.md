@@ -264,8 +264,8 @@ dsh plugin --profile desktop add "E:\path\to\dsh-connect-doubao"
 
 | 项目 | 版本 |
 | --- | --- |
-| DeepSeek Harness | `>=0.1.7-rc.1 <0.3.0-0`（实测：`0.2.0-rc.2`） |
-| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0`（宿主实测：`0.87.1`） |
+| DeepSeek Harness | `>=0.1.7-rc.1 <0.4.0-0`（实测：`0.2.0-rc.2`、`0.3.0-rc.4`） |
+| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.0.0-0 <2.0.0`（宿主实测：`0.87.1`、`1.9.0`） |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 
 官方 `@deepseek-ai/*` 依赖全部声明为 **`peerDependencies`**（不打包，由宿主提供），

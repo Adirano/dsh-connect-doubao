@@ -66,11 +66,25 @@ const INERT_AUTH: { credentials: CredentialStore; authContext: AuthContext } = {
 /** No per-token pricing is knowable for a subscription quota; report zero. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
-/** Image-request budgets: this route is text-only, so the caps are inert. */
+/**
+ * Image-request budgets: this route is text-only, so the caps are inert.
+ *
+ * DSH 0.3's `ResolvedPiAiProviderProfile` additionally REQUIRES the count
+ * fields (`maxRequestImages`, `imageOffloadCountQuantum`,
+ * `requestImageBudgetCount`) as positive numbers, and the host divides the
+ * byte budget by `requestImageBudgetCount` — omitting it yields NaN budgets.
+ * The doubao models declare `input: ['text']`, so no image can ever be within
+ * budget: the byte/pixel caps stay 0 while the count fields carry the
+ * smallest legal positive values (the quantum must not exceed the count).
+ */
 const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 0,
+  maxRequestImages: 1,
+  imageOffloadCountQuantum: 1,
+  requestImageBudgetCount: 20,
   requestImagePixelBudget: 0,
   requestImageMaxBytes: 0,
+  maxImageBytes: 0,
 } as const
 
 /**
