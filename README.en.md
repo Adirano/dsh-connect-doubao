@@ -128,6 +128,14 @@ the document the server hands the app) — not reconstructed by guesswork. The
 `model_item_key` **is** the DSH model id, on purpose: one string instead of a
 translation layer that could only be wrong.
 
+**1M long context (enabled automatically).** DeepSeek V4.1 Flash / V4 Pro, GLM 5.3 / 5.3 Flash / 5.4,
+the Kimi K3 family, Qwen 4 Max and MiMo V2.6 Flash expose a 1M tier. For these models the plugin
+advertises `contextWindow = 1,000,000` to DSH and sends `"1m"` in `option.model_config.memory_profile_key`
+(leaving the menu's `model_extra_params` untouched). DSH then plans for 1M instead of compacting at 128K,
+and the shim relaxes its byte-fit limits for the tier. If an account's menu carries
+`context_length_config.option_list`, that list wins (no `1m` option means the tier is not enabled).
+Set `DSH_DOUBAO_LONG_CONTEXT=0` to disable the automatic 1M tier and keep the 128K default.
+
 | id | name | badge | mode | reasoning |
 | --- | --- | --- | --- | --- |
 | `0` | 豆包 快速 | — | 对话 | ✅ |

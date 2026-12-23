@@ -34,6 +34,7 @@ import {
   DOUBAO_REASONING_LEVELS,
   enabledModelsOf,
   levelIdOf,
+  modelContextWindowOf,
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
 
@@ -165,7 +166,7 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     baseUrl,
     input: ['text'],
     cost: NO_COST,
-    contextWindow: DOUBAO_CONTEXT_WINDOW,
+    contextWindow: modelContextWindowOf(info),
     maxTokens: DOUBAO_MAX_TOKENS,
     reasoning: info.reasoning,
     thinkingLevelMap: levels,

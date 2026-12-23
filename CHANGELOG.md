@@ -4,6 +4,15 @@
 
 ---
 
+## 0.8.9 — 2026-12-23
+
+### 新增
+
+- **DeepSeek V4.1 Flash 等模型支持 1M 长上下文**：此前所有模型都向 DSH 声明固定 128K；现在 1M 档模型自动声明 `contextWindow: 1,000,000`，并在请求 `option.model_config.memory_profile_key` 发 `"1m"`（与豆包网页版切档同一形状，`model_extra_params` 保持菜单默认的 `memory_profile` / `total_window_size` 不变），DSH 不再提前按 128K 压缩；同时把 shim 的入站 body 上限从 4 MiB 提到 16 MiB，并为 1M 档放开字节裁剪预算（3.6 MB prompt / 4 MB body，其余模型仍是 220 KB / 256 KiB 安全线）。可用 `DSH_DOUBAO_LONG_CONTEXT=0` 关闭自动 1M，恢复 128K 声明。已知 1M 模型：DeepSeek V4.1 Flash / V4 Pro、GLM 5.3 / 5.3 Flash / 5.4、Kimi K3 系、Qwen 4 Max、MiMo V2.6 Flash。若在线菜单带 `context_length_config.option_list`，以菜单为准（没给 `1m` 就不启用）。
+- **模型菜单发现更完整**：读取 `Default/Preferences` 时改为合并所有 Chromium 配置档（`Default`、`Profile 2`、`Profile 4`…），不再只见第一个配置档；当 `brief_list` 返回空、本地又没有客户端缓存（例如 Linux 纯网页登录）时，回退解析 `/chat/` 页面 SSR 内联的模型菜单；并解析并传递每个模型的 `model_extra_params` 与 `context_length_config`。
+
+---
+
 ## 0.8.8 — 2026-12-23
 
 ### 新增

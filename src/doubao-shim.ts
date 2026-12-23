@@ -53,6 +53,7 @@ import {
   DOUBAO_IMAGE_MODEL_ID,
   DOUBAO_MODELS,
   findDoubaoModel,
+  isKnownModelId,
   isTaskModel,
   SKILL_CARRIER_MODEL_ID,
   type DoubaoSkillName,
@@ -72,8 +73,12 @@ import { DoubaoStatsTracker, type DoubaoStatsView } from './doubao-stats.ts'
 /** Hostnames the inbound half will accept. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
-/** Cap on an inbound chat body. Doubao replies are short; anything larger is abuse. */
-const MAX_BODY_BYTES = 4 * 1024 * 1024
+/**
+ * Cap on an inbound chat body. 1M-context sessions send the whole transcript
+ * on non-continuing turns (several MB of UTF-8); 16 MiB covers that while
+ * remaining a cheap abuse bound.
+ */
+const MAX_BODY_BYTES = 16 * 1024 * 1024
 
 /** Streaming idle ceiling while one read is outstanding. */
 export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
@@ -281,6 +286,8 @@ export function requestOptions(
   skill?: DoubaoSkillName
   deepThink?: boolean
   taskMode?: boolean
+  memoryProfileKey?: string | null
+  modelExtraParams?: Readonly<Record<string, string>>
 } {
   const level = toDoubaoLevel(parsed.reasoning_effort)
   /**
@@ -318,6 +325,16 @@ export function requestOptions(
   // are filed under 工作任务 (mode_id "3") with no 「工作任务」 prefix to spot them.
   const discovered = liveModels().find((model) => model.id === parsed.model)
   const taskModel = isTaskModel(parsed.model) || discovered?.taskMode === true
+  // Menu-discovered models (person-*, etc.) carry their own request profile
+  // and long-context availability. Static catalog ids keep their legacy shape.
+  const discoveredProfile = discovered !== undefined && parsed.model !== undefined && !isKnownModelId(parsed.model)
+    ? {
+        // Explicit null prevents the id-pattern fallback in buildChatBody from
+        // enabling 1M when the online menu's option list did not offer it.
+        memoryProfileKey: (discovered.memoryProfileKey ?? null) as string | null,
+        ...(discovered.modelExtraParams !== undefined ? { modelExtraParams: discovered.modelExtraParams } : {}),
+      }
+    : {}
   const think = taskModel
     ? {}
     : {
@@ -332,6 +349,7 @@ export function requestOptions(
     // Explicit, so a discovered task model keeps 工作任务 shape (conversation_mode 2,
     // mode_id 3, 256k token limit) instead of silently becoming an ordinary chat.
     ...taskModel ? { taskMode: true } : {},
+    ...discoveredProfile,
   }
 }
 
@@ -574,6 +592,13 @@ export function buildPrompt(
 const DOUBAO_BODY_SAFETY_BYTES = 8_192
 /** Conservative prompt target, below the measured 256 KiB rejection wall. */
 const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
+/**
+ * Prompt target for the 1M-context tier (`model_config.memory_profile_key:
+ * "1m"`). The 256 KiB body wall belongs to the default profile; the 1M tier
+ * needs room for roughly a million tokens, so the fitter must not drop turns
+ * at 220 KB there. 3.6 MB stays under the 4 MB upstream request bound below.
+ */
+const DOUBAO_LONG_CONTEXT_PROMPT_BUDGET_BYTES = 3_600_000
 
 /**
  * Fit the outgoing transcript under Doubao's byte ceiling, dropping the OLDEST
@@ -594,8 +619,9 @@ const DOUBAO_PROMPT_BUDGET_BYTES = 220_000
 export function fitPromptToByteBudget<T extends { role?: string; content?: unknown }>(
   messages: readonly T[],
   contractText: string,
+  promptBudgetBytes: number = DOUBAO_PROMPT_BUDGET_BYTES,
 ): { messages: T[]; dropped: number; truncated: boolean } {
-  const budget = DOUBAO_PROMPT_BUDGET_BYTES - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText, 'utf8')
+  const budget = promptBudgetBytes - DOUBAO_BODY_SAFETY_BYTES - Buffer.byteLength(contractText, 'utf8')
   const bytes = (list: readonly T[]): number => Buffer.byteLength(buildPrompt(list as never), 'utf8')
   if (bytes(messages) <= budget) return { messages: [...messages], dropped: 0, truncated: false }
   if (messages.length === 0) return { messages: [], dropped: 0, truncated: false }
@@ -648,6 +674,8 @@ export interface DoubaoShimOptions {
  * why this used to surface as an unactionable parameter failure.
  */
 const DOUBAO_MAX_BODY_BYTES = 262_144
+/** Request-body ceiling assumed for the 1M-context tier (server limit not published). */
+const DOUBAO_LONG_CONTEXT_MAX_BODY_BYTES = 4_000_000
 
 /**
  * Re-label an invalid-param rejection as a context overflow when the prompt is
@@ -656,16 +684,20 @@ const DOUBAO_MAX_BODY_BYTES = 262_144
  * The two causes share one server code, so the size is what tells them apart —
  * and the size is something we can measure locally before spending a retry.
  */
-export function overflowIfOversized(error: unknown, prompt: string): unknown {
+export function overflowIfOversized(
+  error: unknown,
+  prompt: string,
+  maxBodyBytes: number = DOUBAO_MAX_BODY_BYTES,
+): unknown {
   if (!isInvalidParamFailure(error)) return error
   const bytes = Buffer.byteLength(prompt, 'utf8')
-  if (bytes <= DOUBAO_MAX_BODY_BYTES) return error
+  if (bytes <= maxBodyBytes) return error
   // The English marker is load-bearing: the host classifies overflow by matching
   // provider wording, and a purely Chinese sentence matches none of its
   // patterns — the failure would reach the user as an unclassified error even
   // though we know exactly what it is.
   return new DoubaoUpstreamError(
-    `context window exceeded: 豆包请求体 ${bytes} 字节，超过上限 ${DOUBAO_MAX_BODY_BYTES} 字节（256 KiB）。`
+    `context window exceeded: 豆包请求体 ${bytes} 字节，超过上限 ${maxBodyBytes} 字节。`
       + '请压缩上下文或缩短单条消息后重试。',
     undefined,
     false,
@@ -900,6 +932,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     const chunkId = `doubao-${randomBytes(8).toString('hex')}`
     const created = Math.floor(Date.now() / 1000)
     const chatStartedAt = Date.now()
+    // 1M-tier turns get the larger request-body and prompt budgets; every
+    // other model keeps the measured 256 KiB-safe defaults.
+    const longContextTurn = upstreamOptions.memoryProfileKey === '1m'
+    const promptBudgetBytes = longContextTurn
+      ? DOUBAO_LONG_CONTEXT_PROMPT_BUDGET_BYTES
+      : DOUBAO_PROMPT_BUDGET_BYTES
+    const maxBodyBytes = longContextTurn ? DOUBAO_LONG_CONTEXT_MAX_BODY_BYTES : DOUBAO_MAX_BODY_BYTES
     let firstTokenAt: number | null = null
     const markFirstToken = (): void => {
       if (firstTokenAt === null) firstTokenAt = Date.now()
@@ -985,7 +1024,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
          * context-overflow failure so the host can compact and retry, instead
          * of reporting a generic "invalid param" the user cannot act on.
          */
-        if (!accounting.isContinuationTurn) throw overflowIfOversized(error, prompt)
+        if (!accounting.isContinuationTurn) throw overflowIfOversized(error, prompt, maxBodyBytes)
         forget()
         const fresh: ChatRequestOptions = { ...upstreamOptions }
         delete fresh.conversationId
@@ -993,7 +1032,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         try {
           result = await callOnce(fresh)
         } catch (retryError) {
-          throw isInvalidParamFailure(retryError) ? overflowIfOversized(retryError, prompt) : retryError
+          throw isInvalidParamFailure(retryError) ? overflowIfOversized(retryError, prompt, maxBodyBytes) : retryError
         }
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
@@ -1214,6 +1253,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       const imageModel = isImageModel(parsed.model)
       const selectedOptions = requestOptions(parsed)
+      // 1M-tier turns get the larger prompt and body budgets; other models keep
+      // the measured 256 KiB-safe defaults.
+      const longContextTurn = selectedOptions.memoryProfileKey === '1m'
+      const promptBudgetBytes = longContextTurn
+        ? DOUBAO_LONG_CONTEXT_PROMPT_BUDGET_BYTES
+        : DOUBAO_PROMPT_BUDGET_BYTES
+      const maxBodyBytes = longContextTurn ? DOUBAO_LONG_CONTEXT_MAX_BODY_BYTES : DOUBAO_MAX_BODY_BYTES
 
       // Refuse before spending quota when the account has no headroom.
       const quota = await fetchQuota(options.resolveCredentials !== undefined ? { credentials } : {})
@@ -1259,7 +1305,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // the token meter. Trim the oldest turns here rather than let the turn fail.
       const fitted = imageModel
         ? { messages: outgoing, dropped: 0, truncated: false }
-        : fitPromptToByteBudget(outgoing, emulatedContractText)
+        : fitPromptToByteBudget(outgoing, emulatedContractText, promptBudgetBytes)
       if (fitted.dropped > 0 || fitted.truncated) {
         // Never silent: a dropped prefix changes what the model can see.
         process.stderr.write(
@@ -1358,7 +1404,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           })
           // Same relabel as the streaming path: an oversized body is the
           // host's cue to compact, not an upstream parameter error.
-          throw overflowIfOversized(error, prompt)
+          throw overflowIfOversized(error, prompt, maxBodyBytes)
         }
         const completedAt = Date.now()
         remember(result.conversationId)

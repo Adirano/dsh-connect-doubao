@@ -47,11 +47,15 @@ import {
   DEFAULT_BOT_ID,
 } from './doubao-upstream.ts'
 import {
+  DOUBAO_LONG_CONTEXT_WINDOW,
   DOUBAO_MODELS,
   DOUBAO_UNAVAILABLE_MODELS,
   DOUBAO_IMAGE_MODEL_ID,
   DOUBAO_IMAGE_MODEL_NAME,
+  ONE_MILLION_PROFILE_KEY,
+  isOneMillionContextModel,
   isTaskModel,
+  longContextEnabled,
   supportsReasoning,
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
@@ -114,6 +118,19 @@ export interface DiscoveredEntry {
    * least one of them.
    */
   reasoningOptions?: Array<{ level: number; name: string }>
+  /**
+   * Per-model `model_extra_params` carried by the menu (memory_profile /
+   * total_window_size). Used as the request's default profile; the 1M tier is
+   * selected separately by `model_config.memory_profile_key`.
+   */
+  modelExtraParams?: Record<string, string>
+  /**
+   * Context-length choices the server offers for this model
+   * (`context_length_config.option_list[].key`: 256k / 300k / 1m). Present on
+   * accounts where the selector is enabled; absence falls back to the known
+   * 1M-capable model list.
+   */
+  contextLengthKeys?: string[]
 }
 
 /** Read a LEB128 varint. Returns [value, nextOffset] or undefined. */
@@ -236,7 +253,11 @@ function candidateProfileDirs(): string[] {
     seen.add(key)
     dirs.push(dir)
   }
-  for (const profile of listDoubaoProfiles()) add(profile.dir)
+  const profiles = listDoubaoProfiles()
+  // An explicit profileDir / DSH_DOUBAO_PROFILE wins over auto-detected
+  // profiles — the same precedence the rest of the plugin uses.
+  const explicit = profiles.filter((profile) => profile.source === 'manual' || profile.source === 'env')
+  for (const profile of explicit.length > 0 ? explicit : profiles) add(profile.dir)
   if (dirs.length === 0) add(findDoubaoUserDataDir())
   return dirs
 }
@@ -246,14 +267,35 @@ export function discoveryCacheDirs(): string[] {
   const dirs: string[] = []
   const seen = new Set<string>()
   for (const userData of candidateProfileDirs()) {
-    for (const dbDir of CACHE_DB_DIRS) {
-      const full = join(userData, 'Default', 'IndexedDB', dbDir)
-      const key = full.toLowerCase()
-      if (!seen.has(key) && existsSync(full)) {
-        seen.add(key)
-        dirs.push(full)
+    for (const profileDir of chromiumProfileDirs(userData)) {
+      for (const dbDir of CACHE_DB_DIRS) {
+        const full = join(profileDir, 'IndexedDB', dbDir)
+        const key = full.toLowerCase()
+        if (!seen.has(key) && existsSync(full)) {
+          seen.add(key)
+          dirs.push(full)
+        }
       }
     }
+  }
+  return dirs
+}
+
+/**
+ * Chromium profile folders under one `User Data` directory: `Default` plus
+ * every `Profile N` (the signed-in account often lives in `Profile 4`, while
+ * `Default` still holds an older or empty cache).
+ */
+function chromiumProfileDirs(userData: string): string[] {
+  const dirs = [join(userData, 'Default')]
+  try {
+    for (const entry of readdirSync(userData, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^Profile \d+$/.test(entry.name)) {
+        dirs.push(join(userData, entry.name))
+      }
+    }
+  } catch {
+    /* missing User Data directory: only Default is attempted */
   }
   return dirs
 }
@@ -310,6 +352,30 @@ function reasoningOptionsOf(config: unknown): Array<{ level: number; name: strin
   return out.length === 0 ? undefined : out
 }
 
+/** String-only `model_extra_params` from a menu item, or undefined. */
+function menuExtraParamsOf(value: unknown): Record<string, string> | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const out: Record<string, string> = {}
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof raw === 'string' && raw !== '') out[key] = raw
+    else if (typeof raw === 'number' && Number.isFinite(raw)) out[key] = String(raw)
+  }
+  return Object.keys(out).length === 0 ? undefined : out
+}
+
+/** `context_length_config.option_list[].key` values, or undefined when absent. */
+function contextLengthKeysOf(value: unknown): string[] | undefined {
+  if (value === null || typeof value !== 'object') return undefined
+  const options = (value as { option_list?: unknown }).option_list
+  if (!Array.isArray(options)) return undefined
+  const keys: string[] = []
+  for (const option of options as Array<{ key?: unknown }>) {
+    const key = typeof option?.key === 'string' ? option.key.trim() : ''
+    if (key !== '' && !keys.includes(key)) keys.push(key)
+  }
+  return keys.length === 0 ? undefined : keys
+}
+
 /** Parse `item_list` entries shared by both Desktop Preferences cache and HTTP `brief_list`. */
 function parseMenuItems(items: unknown): DiscoveredEntry[] {
   if (!Array.isArray(items)) return []
@@ -320,6 +386,8 @@ function parseMenuItems(items: unknown): DiscoveredEntry[] {
     default_mode?: unknown
     tag_list?: unknown
     reasoning_effort_config?: unknown
+    model_extra_params?: unknown
+    context_length_config?: unknown
   }>) {
     const key = typeof item?.model_item_key === 'string' ? item.model_item_key : undefined
     const name = typeof item?.name === 'string' ? item.name : undefined
@@ -329,6 +397,8 @@ function parseMenuItems(items: unknown): DiscoveredEntry[] {
     const mode = typeof item.default_mode === 'string' ? item.default_mode : undefined
     const rate = rateOf(item.tag_list)
     const reasoningOptions = reasoningOptionsOf(item.reasoning_effort_config)
+    const modelExtraParams = menuExtraParamsOf(item.model_extra_params)
+    const contextLengthKeys = contextLengthKeysOf(item.context_length_config)
     out.push({
       key,
       name,
@@ -336,6 +406,8 @@ function parseMenuItems(items: unknown): DiscoveredEntry[] {
       ...(mode === undefined ? {} : { mode }),
       ...(rate === undefined ? {} : { rate }),
       ...(reasoningOptions === undefined ? {} : { reasoningOptions }),
+      ...(modelExtraParams === undefined ? {} : { modelExtraParams }),
+      ...(contextLengthKeys === undefined ? {} : { contextLengthKeys }),
     })
   }
   return out
@@ -375,10 +447,86 @@ export function parseBriefListResponse(payload: unknown): DiscoveredEntry[] {
   return out
 }
 
-function readPreferencesFromDir(userData: string): DiscoveredEntry[] {
+/** End index (inclusive) of the JSON object starting at `start`, or -1. */
+function endOfJsonObject(text: string, start: number): number {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') { inString = true; continue }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+/**
+ * Parse the model menu out of the Doubao web page's SSR HTML.
+ *
+ * `/alice/slot/action_bar_v3/brief_list` only returns the bottom tool-bar
+ * entries for many accounts (entry_list empty), while the full office menu is
+ * inlined into the `/chat/` HTML as `modeSelectData` / `menuConfV2`. Pure web
+ * sign-ins (including Linux, where no desktop cache exists) need this source
+ * to discover models such as DeepSeek V4.1 Flash and their menu parameters.
+ */
+export function parseSsrMenuHtml(html: string): DiscoveredEntry[] {
+  if (typeof html !== 'string' || html === '') return []
+  const out: DiscoveredEntry[] = []
+  const seen = new Set<string>()
+  const addItems = (items: unknown): void => {
+    for (const parsed of parseMenuItems(items)) {
+      if (!seen.has(parsed.key)) {
+        seen.add(parsed.key)
+        out.push(parsed)
+      }
+    }
+  }
+  const inspect = (value: unknown, depth: number): void => {
+    if (value === null || typeof value !== 'object' || depth > 4) return
+    const rec = value as Record<string, unknown>
+    const menu = (rec.menuConfV2 ?? rec.menuConf) as
+      | { model_list?: { item_list?: unknown } }
+      | undefined
+    if (menu !== null && typeof menu === 'object') addItems(menu.model_list?.item_list)
+    if (rec.modeSelectData !== undefined) inspect(rec.modeSelectData, depth + 1)
+  }
+  for (const marker of ['"modeSelectData"', '"menuConfV2"']) {
+    for (let at = 0; ;) {
+      const found = html.indexOf(marker, at)
+      if (found < 0) break
+      at = found + marker.length
+      let i = at
+      while (i < html.length && /\s/.test(html[i] ?? '')) i += 1
+      if (html[i] !== ':') continue
+      i += 1
+      while (i < html.length && /\s/.test(html[i] ?? '')) i += 1
+      if (html[i] !== '{') continue
+      const end = endOfJsonObject(html, i)
+      if (end < 0) continue
+      try {
+        inspect(JSON.parse(html.slice(i, end + 1)), 0)
+      } catch {
+        /* a non-JSON occurrence (script source, etc.) */
+      }
+    }
+  }
+  return out
+}
+
+function readPreferencesFromDir(profileDir: string): DiscoveredEntry[] {
   let raw: string
   try {
-    raw = readFileSync(join(userData, 'Default', 'Preferences'), 'utf8')
+    raw = readFileSync(join(profileDir, 'Preferences'), 'utf8')
   } catch {
     return []
   }
@@ -424,11 +572,22 @@ function readPreferencesFromDir(userData: string): DiscoveredEntry[] {
 }
 
 export function readPreferencesEntries(): DiscoveredEntry[] {
-  for (const dir of candidateProfileDirs()) {
-    const entries = readPreferencesFromDir(dir)
-    if (entries.length > 0) return entries
+  const out: DiscoveredEntry[] = []
+  const seen = new Set<string>()
+  // Scan every profile (Default, Profile 2, Profile 4, ...), not only the
+  // first: the active menu is often written to a secondary Chromium profile
+  // while Default still holds the previous cache.
+  for (const userData of candidateProfileDirs()) {
+    for (const profileDir of chromiumProfileDirs(userData)) {
+      for (const entry of readPreferencesFromDir(profileDir)) {
+        if (!seen.has(entry.key)) {
+          seen.add(entry.key)
+          out.push(entry)
+        }
+      }
+    }
   }
-  return []
+  return out
 }
 
 /**
@@ -464,6 +623,44 @@ export function discoverAllCachedModels(): DiscoveredEntry[] {
  * whole point: when Doubao renames or adds a chat model, it shows up here
  * without a plugin release.
  */
+/** Turn one menu entry into the catalog model the adapter/adapter sees. */
+export function modelInfoFromEntry(entry: DiscoveredEntry): DoubaoModelInfo {
+  const staticMatch = DOUBAO_MODELS.find((m) => m.id === entry.key)
+  const taskMode = entry.taskOnly || isTaskModel(entry.key)
+  // A discovered task model has no static badge to inherit, and its name is a
+  // plain product name (「GLM 5.3」, not 「工作任务 GLM 5.3」) — without this the
+  // card would render it as an ordinary chat entry while it runs in task mode.
+  const badge = staticMatch?.badge ?? (taskMode ? TASK_MODE_PREFIX : undefined)
+  // 1M tier: when the menu provides a context-length option list, honour it
+  // (the server can withdraw the 1m option); otherwise fall back to the known
+  // list of models Doubao opened to 1M.
+  const oneMillionTier = entry.contextLengthKeys !== undefined
+    ? entry.contextLengthKeys.some((key) => key.toLowerCase() === '1m')
+    : isOneMillionContextModel(entry.key)
+  const longContext = oneMillionTier && longContextEnabled()
+  return {
+    id: entry.key,
+    name: staticMatch?.name ?? entry.name,
+    ...(badge !== undefined ? { badge } : {}),
+    // The menu dump flags every entry as reasoning-capable; whether it can
+    // actually think is a measurement, not a menu property.
+    reasoning: supportsReasoning(entry.key),
+    ...(taskMode ? { taskMode: true } : {}),
+    // Both come from the menu, and both are per-model: the multiplier the app
+    // shows beside the name, and the ladder it offers for THIS model.
+    ...(entry.rate !== undefined ? { rate: entry.rate } : {}),
+    ...(entry.reasoningOptions !== undefined ? { reasoningOptions: entry.reasoningOptions } : {}),
+    // The live menu's per-model request profile is forwarded for models this
+    // release does not statically know (e.g. person-deepseek-*).
+    ...(staticMatch === undefined && entry.modelExtraParams !== undefined
+      ? { modelExtraParams: entry.modelExtraParams }
+      : {}),
+    ...(longContext
+      ? { memoryProfileKey: ONE_MILLION_PROFILE_KEY, contextWindow: DOUBAO_LONG_CONTEXT_WINDOW }
+      : {}),
+  }
+}
+
 export function discoverModels(now = Date.now()): DoubaoModelInfo[] | undefined {
   const all = discoverAllCachedModels()
   const unavailableIds = new Set(DOUBAO_UNAVAILABLE_MODELS.map((m) => m.id))
@@ -483,27 +680,7 @@ export function discoverModels(now = Date.now()): DoubaoModelInfo[] | undefined 
       if (bNum) return 1
       return a.key.localeCompare(b.key)
     })
-    .map((entry) => {
-      const staticMatch = DOUBAO_MODELS.find((m) => m.id === entry.key)
-      const taskMode = entry.taskOnly || isTaskModel(entry.key)
-      // A discovered task model has no static badge to inherit, and its name is a
-      // plain product name (「GLM 5.3」, not 「工作任务 GLM 5.3」) — without this the
-      // card would render it as an ordinary chat entry while it runs in task mode.
-      const badge = staticMatch?.badge ?? (taskMode ? TASK_MODE_PREFIX : undefined)
-      return {
-        id: entry.key,
-        name: staticMatch?.name ?? entry.name,
-        ...(badge !== undefined ? { badge } : {}),
-        // The menu dump flags every entry as reasoning-capable; whether it can
-        // actually think is a measurement, not a menu property.
-        reasoning: supportsReasoning(entry.key),
-        ...(taskMode ? { taskMode: true } : {}),
-        // Both come from the menu, and both are per-model: the multiplier the app
-        // shows beside the name, and the ladder it offers for THIS model.
-        ...(entry.rate !== undefined ? { rate: entry.rate } : {}),
-        ...(entry.reasoningOptions !== undefined ? { reasoningOptions: entry.reasoningOptions } : {}),
-      }
-    })
+    .map(modelInfoFromEntry)
   // Ensure static task-mode models (seed-lite-7b, 5, 9) are always present even
   // if the local IndexedDB only cached the chat-mode subset.
   for (const staticModel of DOUBAO_MODELS) {
@@ -569,7 +746,21 @@ export async function refreshDiscovery(options: { force?: boolean; now?: number 
           },
         )
         if (response.ok) {
-          const parsed = parseBriefListResponse(await response.json())
+          let parsed = parseBriefListResponse(await response.json())
+          // Many accounts get an empty action bar list; the office model menu
+          // is then only present in the /chat/ page's SSR HTML.
+          if (parsed.length === 0) {
+            try {
+              const page = await fetch('https://www.doubao.com/chat/', {
+                method: 'GET',
+                headers: buildHeaders(credentials),
+                signal: AbortSignal.timeout(20_000),
+              })
+              if (page.ok) parsed = parseSsrMenuHtml(await page.text())
+            } catch {
+              /* fall back to local caches / static list */
+            }
+          }
           if (parsed.length > 0) {
             httpEntries = parsed
             httpFetchedAt = options.now ?? Date.now()

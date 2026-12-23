@@ -42,6 +42,7 @@ import {
   DOUBAO_PROVIDER_DISPLAY_NAME,
   discoverDoubaoModels,
   enabledModelsOf,
+  modelContextWindowOf,
 } from './doubao-catalog.ts'
 import { ENABLED_MODEL_IDS_FIELD, effectiveIds, profileDirOf, toolEmulationOf } from './doubao-config.ts'
 import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
@@ -358,7 +359,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
         return enabledModelsOf(effectiveIds(current), catalog).map(model => ({
           id: model.id,
           name: model.name,
-          contextWindow: DOUBAO_CONTEXT_WINDOW,
+          contextWindow: modelContextWindowOf(model),
           maxTokens: DOUBAO_MAX_TOKENS,
           inputModalities: ['text' as const],
         }))

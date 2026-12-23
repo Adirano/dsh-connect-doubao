@@ -104,9 +104,10 @@ Windows 上走当前用户 DPAPI，Linux 上走 `~/.dsh/doubao-credentials.key`�
 
 **清单不是硬编码的，是照抄豆包客户端菜单。** 客户端每次刷新菜单都会把它写进
 `Default/Preferences` 的 `saman.local_storage_for_web['frontend-request-cache']`
-（`_DesktopActionBarBriefListRequestCacheDataV1.data.modeSelectData`），插件读这里，
-所以豆包上新模型、调价、改档位都会自动出现，不需要等插件发版。IndexedDB 只在 Preferences
-尚未写入时兜底。
+（`_DesktopActionBarBriefListRequestCacheDataV1.data.modeSelectData`），插件读这里
+（并合并 `Default` / `Profile N` 所有配置档），所以豆包上新模型、调价、改档位都会自动出现，
+不需要等插件发版。IndexedDB 只在 Preferences 尚未写入时兜底；没有本地客户端缓存的纯网页登录
+（Linux / Web）则改读 `https://www.doubao.com/chat/` 页面 SSR 内联的菜单。
 
 豆包把模型按**模式**分组（`default_mode`：`1` = 对话，`3` = 工作任务）。当前这台机器读到的：
 
@@ -129,6 +130,13 @@ Windows 上走当前用户 DPAPI，Linux 上走 `~/.dsh/doubao-credentials.key`�
 > **倍率是客户端菜单的原始文本，只作展示。** 本插件不参与计费，也无法核对实际扣费；
 > `限时优惠 0.01x` / `小额免费` 是活动标签，卡片上用描边样式与常价区分。
 > 这份表会随客户端菜单变化，以上是 2026-11-12 实测结果。
+
+**1M 长上下文（默认自动）。** DeepSeek V4.1 Flash / V4 Pro、GLM 5.3 / 5.3 Flash / 5.4、Kimi K3 系、
+Qwen 4 Max、MiMo V2.6 Flash 等模型已开放 1M 档。插件为这些模型向 DSH 声明 `contextWindow = 1,000,000`，
+并在请求的 `option.model_config.memory_profile_key` 里发 `"1m"`（`model_extra_params` 保持菜单默认值不变）；
+DSH 因此按 1M 规划上下文，不再在 128K 就提前压缩，中间层也为 1M 档放开了字节裁剪预算。
+如果账号菜单带 `context_length_config.option_list`，以菜单为准（未提供 `1m` 则不启用）。
+设 `DSH_DOUBAO_LONG_CONTEXT=0` 可关闭自动 1M，所有模型恢复 128K 安全声明。
 
 **思考档位是逐模型的，不是统一三档。** 菜单的 `reasoning_effort_config.option_list` 每个模型
 各写一份：GLM 只有 低/高/最高（3/5/7），2.1 Lite 是 低/中/高（3/4/5），「自动」甚至把「中」写在

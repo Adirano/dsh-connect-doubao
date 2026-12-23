@@ -57,6 +57,65 @@ export const DOUBAO_PROVIDER_DISPLAY_NAME = '豆包（Doubao）'
 export const DOUBAO_CONTEXT_WINDOW = 128_000
 
 /**
+ * The 1M-context tier Doubao exposes on some models (DeepSeek V4.1 Flash /
+ * V4 Pro, GLM 5.3/5.4, Kimi K3 family, Qwen 4 Max, MiMo V2.6 Flash as of
+ * 2026-12).
+ *
+ * The selection is a request-level switch, NOT a change to the model's
+ * `model_extra_params`: the web picker sends `model_config.memory_profile_key:
+ * "1m"` while leaving the server-provided default (`300k_230` / `300000`)
+ * untouched. The model's advertised window must be raised to this same value,
+ * otherwise DSH compacts a conversation around the old 128K ceiling and never
+ * uses the tier.
+ *
+ * `DSH_DOUBAO_LONG_CONTEXT=0` turns the automatic 1M tier off.
+ */
+export const DOUBAO_LONG_CONTEXT_WINDOW = 1_000_000
+export const ONE_MILLION_PROFILE_KEY = '1m'
+
+/** Whether the automatic 1M tier is enabled (default: on). */
+export function longContextEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.DSH_DOUBAO_LONG_CONTEXT
+  if (typeof raw !== 'string' || raw.trim() === '') return true
+  return !/^(0|false|off|no)$/i.test(raw.trim())
+}
+
+/**
+ * Models known to have been opened to the 1M tier by Doubao (fallback when
+ * the account's menu does not carry `context_length_config`).
+ */
+const ONE_MILLION_KEY_PATTERNS: readonly RegExp[] = [
+  /^person-deepseek-v4[.-]1-flash(?:-|$)/,
+  /^person-deepseek-v4-pro(?:-|$)/,
+  /^person-glm-5-3(?:-flash)?(?:-|$)/,
+  /^person-glm-5-4(?:-|$)/,
+  /^person-kimi-k3(?:-1-pro(?:-highspeed)?)?(?:-|$)/,
+  /^person-mimo-v2-6-flash(?:-|$)/,
+  /^person-qwen4-max(?:-|$)/,
+]
+
+/** True for model ids whose 1M tier is known to be live on Doubao. */
+export function isOneMillionContextModel(id: string | undefined): boolean {
+  return typeof id === 'string' && ONE_MILLION_KEY_PATTERNS.some((pattern) => pattern.test(id))
+}
+
+/** `memory_profile_key` to put on a request for this model, or undefined. */
+export function longContextProfileKeyOf(
+  id: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  return longContextEnabled(env) && isOneMillionContextModel(id) ? ONE_MILLION_PROFILE_KEY : undefined
+}
+
+/** Advertised context window for a catalog entry (its own, else the safe default). */
+export function modelContextWindowOf(model: Pick<DoubaoModelInfo, 'contextWindow'> | undefined): number {
+  const value = model?.contextWindow
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : DOUBAO_CONTEXT_WINDOW
+}
+
+/**
  * Output ceiling, in tokens.
  *
  * Deliberately modest: the compaction trigger is `W − O − headroom`, so a
@@ -341,6 +400,23 @@ export interface DoubaoModelInfo {
    * publishes 低/中/高, so one shared list is wrong for at least one of them.
    */
   reasoningOptions?: readonly DoubaoReasoningOption[]
+  /**
+   * Per-model `model_extra_params` from the client menu (e.g.
+   * `{ memory_profile: '300k_230', total_window_size: '300000' }`). Sent
+   * unchanged as the request's default profile; the 1M tier is selected
+   * separately with {@link memoryProfileKey}.
+   */
+  modelExtraParams?: Readonly<Record<string, string>>
+  /**
+   * `model_config.memory_profile_key` for models switched to the 1M tier
+   * (`'1m'`). Absent for the default profile.
+   */
+  memoryProfileKey?: string
+  /**
+   * Context window advertised to DSH. Absent on models without a known
+   * override, which keep the safe 128K default.
+   */
+  contextWindow?: number
 }
 
 /** A menu tag that states a price multiplier or a campaign. */
@@ -493,7 +569,7 @@ export function discoverDoubaoModels(
   return models.map((model) => ({
     id: model.id,
     name: model.badge === undefined ? model.name : `${model.name} · ${model.badge}`,
-    contextWindow: DOUBAO_CONTEXT_WINDOW,
+    contextWindow: modelContextWindowOf(model),
     maxTokens: DOUBAO_MAX_TOKENS,
     // Text-only: this route sends one Doubao text_block and never forwards
     // image parts, so advertising otherwise would be a lie the picker honours.

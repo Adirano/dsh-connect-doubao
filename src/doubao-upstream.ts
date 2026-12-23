@@ -39,7 +39,6 @@ import {
   CHAT_AGENT_MODE,
   TASK_AGENT_MODE,
   CREATION_BLOCK_TYPE,
-  DOUBAO_CONTEXT_WINDOW,
   DOUBAO_IMAGE_MODEL_ID,
   type DoubaoSkillName,
   findDoubaoModel,
@@ -47,6 +46,7 @@ import {
   inputSkillOf,
   isTaskModel,
   levelIdOf,
+  longContextProfileKeyOf,
   needDeepThinkValue,
   TASK_RUNTIME_LOCAL_PC,
   TASK_SANDBOX_AUTH_ALLOW_ALL,
@@ -382,6 +382,19 @@ export interface ChatRequestOptions {
    */
   forceRelay?: boolean
   /**
+   * `model_config.memory_profile_key` sent with the request — `'1m'` selects
+   * the 1M-context tier. `null` explicitly disables the 1M tier even when the
+   * model id is known to support it (the online menu's
+   * `context_length_config.option_list` did not offer `1m`). `undefined` lets
+   * built-in knowledge of 1M-capable models decide (CLI callers).
+   */
+  memoryProfileKey?: string | null
+  /**
+   * The per-model `model_extra_params` from the live client menu; sent as the
+   * default profile alongside the optional 1M switch.
+   */
+  modelExtraParams?: Readonly<Record<string, string>>
+  /**
    * Ask for the 深度思考 pass (probe knob; see `buildChatBody`).
    */
   deepThink?: boolean
@@ -585,12 +598,21 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         taskModelSelected ? prompt : undefined,
       )
     : plainTaskParam
+  // The menu's per-model profile (memory_profile / total_window_size) is the
+  // default; the built-in task-mode fallback applies when a caller has no menu
+  // entry (static catalog / CLI probe).
+  const menuExtraParams = options.modelExtraParams
   const modelExtraParams: Record<string, string> = taskModelSelected
     ? {
-        input_token_limit: '256k',
+        ...(menuExtraParams ?? { input_token_limit: '256k' }),
         ...(model.id === 'seed-lite-7b' ? { reasoning_effort: levelIdOf(level.level) } : {}),
       }
-    : {}
+    : { ...(menuExtraParams ?? {}) }
+  // 1M tier: `model_config.memory_profile_key: "1m"` while model_extra_params
+  // stays at the server-provided default. `null` from the caller disables it.
+  const memoryProfileKey = options.memoryProfileKey === null
+    ? undefined
+    : (options.memoryProfileKey ?? longContextProfileKeyOf(model.id))
 
   return {
     messages: [
@@ -677,6 +699,7 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         // `input_token_limit: "256k"` (and `reasoning_effort` for seed-lite-7b).
         model_extra_params: modelExtraParams,
         reasoning_effort: level.level,
+        ...(memoryProfileKey === undefined ? {} : { memory_profile_key: memoryProfileKey }),
       },
       aggregate_params: {
         mention_skill_list: '[]',
