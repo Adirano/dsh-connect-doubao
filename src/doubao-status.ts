@@ -13,7 +13,7 @@
  * @module dsh-connect-doubao/status
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { fetchQuota, findWindow, millisUntilReset, invalidateQuotaCache, type QuotaWindow } from './doubao-quota.ts'
+import { fetchQuota, findWindow, millisUntilReset, invalidateQuotaCache, type DoubaoQuota, type QuotaWindow } from './doubao-quota.ts'
 import {
   describeProfileLocation,
   invalidateCredentialCache,
@@ -24,10 +24,12 @@ import { browserLogin } from './doubao-auth-browser.ts'
 import {
   accountsView,
   ensureAccounts,
+  loadAccountCredentials,
   removeAccount,
   renameAccount,
   setActiveAccount,
   upsertAccountFromPairs,
+  type DoubaoAccount,
 } from './doubao-accounts.ts'
 import {
   beijingToday,
@@ -55,6 +57,9 @@ export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao/accounts'
 
 /** Route serving daily check-in status and the batch claim action. */
 export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
+
+/** Route serving live remaining credits for the active account (and all accounts with `?all=1`). */
+export const DOUBAO_CREDITS_PATH = '/plugins/dsh-connect-doubao/credits'
 
 /** Hostnames an inbound browser request may come from. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -712,6 +717,124 @@ export function registerDoubaoStatsRoute(
       try {
         deps.reset?.()
         json(res, 200, deps.read())
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/* ------------------------------------------------------------------ *
+ * Live remaining credits per account (composer capsule popover)
+ * ------------------------------------------------------------------ */
+
+/** One account's live credits row for the composer panel. Allow-listed. */
+export interface DoubaoCreditAccountView {
+  id: string
+  label: string
+  /** Display name: the account's nickname when known, else its label. */
+  accountName: string
+  /** Last 4 digits of the Doubao user id, when known. */
+  userIdTail: string | null
+  active: boolean
+  /** Remaining total across package + bonus windows; null when unreadable. */
+  available: number | null
+  /** Why the balance could not be read; never a cookie or token. */
+  error: string | null
+}
+
+export interface DoubaoCreditsView {
+  ok: boolean
+  fetchedAt: number
+  activeId: string | null
+  accounts: DoubaoCreditAccountView[]
+}
+
+function creditRowBase(account: DoubaoAccount, activeId: string | null): Pick<DoubaoCreditAccountView, 'id' | 'label' | 'accountName' | 'userIdTail' | 'active'> {
+  return {
+    id: account.id,
+    label: account.label,
+    accountName: account.nickname ?? account.label,
+    userIdTail: account.userId !== undefined && account.userId.length >= 4
+      ? account.userId.slice(-4)
+      : null,
+    active: account.id === activeId,
+  }
+}
+
+/**
+ * Build the credits view.
+ *
+ * `all=false` reads ONLY the active account through the shared quota cache
+ * (the capsule's readout — one summary call per TTL, not one per account).
+ * `all=true` reads each account's own quota with its own credentials, which
+ * is what the opened popover shows. Accounts run sequentially with a small
+ * gap so a multi-account panel does not burst the quota endpoint.
+ */
+async function buildCreditsView(all: boolean): Promise<DoubaoCreditsView> {
+  const store = ensureAccounts()
+  const accounts = store?.accounts ?? []
+  const activeId = store?.activeAccountId ?? accounts[0]?.id ?? null
+  const rows: DoubaoCreditAccountView[] = []
+  if (accounts.length === 0) return { ok: true, fetchedAt: Date.now(), activeId, accounts: rows }
+
+  if (!all) {
+    const active = accounts.find((a) => a.id === activeId) ?? accounts[0]
+    if (active !== undefined) {
+      const quota = await fetchQuota()
+      rows.push({
+        ...creditRowBase(active, activeId),
+        available: quota.error === undefined ? remainingTotal(quota) : null,
+        error: quota.error ?? null,
+      })
+    }
+    return { ok: true, fetchedAt: Date.now(), activeId, accounts: rows }
+  }
+
+  let first = true
+  for (const account of accounts) {
+    if (!first) await new Promise((resolve) => setTimeout(resolve, 250))
+    first = false
+    const credentials = loadAccountCredentials(account.id)
+    if (credentials === undefined) {
+      rows.push({
+        ...creditRowBase(account, activeId),
+        available: null,
+        error: '登录态不可用，请重新登录',
+      })
+      continue
+    }
+    const quota: DoubaoQuota = await fetchQuota({ credentials, force: true })
+    rows.push({
+      ...creditRowBase(account, activeId),
+      available: quota.error === undefined ? remainingTotal(quota) : null,
+      error: quota.error ?? null,
+    })
+  }
+  return { ok: true, fetchedAt: Date.now(), activeId, accounts: rows }
+}
+
+/**
+ * Register the read-only credits route used by the composer capsule.
+ *
+ * GET only, loopback guarded like every other route here. It returns numbers
+ * and account labels — never cookie values or sealed blobs.
+ */
+export function registerDoubaoCreditsRoute(
+  ctx: { webServer: WebServerLike },
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CREDITS_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res)) return
+      try {
+        const search = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
+        json(res, 200, await buildCreditsView(search.get('all') === '1'))
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
       }

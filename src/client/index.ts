@@ -27,6 +27,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { DoubaoQuotaCard } from './DoubaoQuotaCard.tsx'
 import type { DoubaoCardInjected } from './DoubaoQuotaCard.tsx'
+import { DoubaoComposerCredits } from './DoubaoComposerCredits.tsx'
 import {
   DoubaoComposerRateControl,
   DoubaoModelOptionLabel,
@@ -72,6 +73,61 @@ export const MODEL_LABEL_PRIORITY = -106
 
 /** Only the universally available seats; see the module note on the gate. */
 export const inject = ['slots', 'locale']
+
+/**
+ * Open Settings on this plugin's section (the credits popover's 设置 button).
+ *
+ * Route 1 reads the `sidebar.settings` slot's store seat and calls
+ * `actions.openSection('dsh-connect-doubao')` — the shell-owned modal state,
+ * no DOM guessing. Route 2 is the fallback for a shell without the seat: open
+ * the settings dialog and click this plugin's nav row label once it mounts.
+ * Returns whether any route was attempted; never throws.
+ */
+export function openDoubaoSettingsSection(
+  get: (name: string) => unknown,
+  label: string,
+  sectionId = 'dsh-connect-doubao',
+): boolean {
+  try {
+    const slots = get('slots') as
+      | { entries?: (key: string) => readonly { store?: unknown }[] }
+      | undefined
+    const seat = slots?.entries?.('sidebar.settings')?.[0]?.store as
+      | { create?: () => { actions?: { openSection?: (id: string) => void; open?: () => void } } }
+      | undefined
+    const instance = seat?.create?.()
+    if (typeof instance?.actions?.openSection === 'function') {
+      instance.actions.openSection(sectionId)
+      return true
+    }
+    if (typeof instance?.actions?.open === 'function') {
+      instance.actions.open()
+      return true
+    }
+  } catch { /* host without the seat: fall through to the DOM route */ }
+  try {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return false
+    if (document.querySelector('[data-shortcut-modal="settings"]') === null) {
+      const trigger = Array.from(
+        document.querySelectorAll('button[aria-haspopup="dialog"][aria-expanded]'),
+      ).find((button) => button.getAttribute('aria-expanded') !== 'true') as HTMLElement | undefined
+      if (trigger === undefined) return false
+      trigger.click()
+    }
+    // The panel mounts synchronously; nav labels arrive a tick later.
+    window.setTimeout(() => {
+      try {
+        const scope = document.querySelector('[data-shortcut-modal="settings"]') ?? document
+        const row = Array.from(scope.querySelectorAll('button'))
+          .find((button) => (button.textContent ?? '').trim() === label.trim()) as HTMLElement | undefined
+        row?.click()
+      } catch { /* best effort */ }
+    }, 120)
+    return true
+  } catch {
+    return false
+  }
+}
 
 /**
  * Register the card copy and the card itself under Plugin configuration.
@@ -270,8 +326,41 @@ export function apply(ctx: DoubaoClientContext): void {
       }
     }
 
+    /**
+     * Credits capsule + per-account popover, rendered in the composer row
+     * immediately before the model picker (`conversation.input.right` order 4
+     * matches the reference connector's placement). Gated inside the component
+     * on the session's selected provider being Doubao.
+     */
+    const registerComposerCredits = (): void => {
+      try {
+        ctx.slots.inject('conversation.input.right' as never, () => (ctx.slots as unknown as {
+          register(
+            options: {
+              name: string
+              id: string
+              order: number
+              inject: () => { t: typeof t; onOpenSettings: () => boolean }
+            },
+            component: unknown,
+          ): () => void
+        }).register({
+          name: 'conversation.input.right',
+          id: 'doubao-credits',
+          order: 4,
+          inject: () => ({
+            t,
+            onOpenSettings: () => openDoubaoSettingsSection(softGet, t('card.navLabel')),
+          }),
+        }, DoubaoComposerCredits))
+      } catch (error: unknown) {
+        console.error('[dsh-connect-doubao] conversation.input.right credits failed to register:', error)
+      }
+    }
+
     registerModelRateLabel()
     registerComposerRateControl()
+    registerComposerCredits()
   } catch (error: unknown) {
     // Degrade silently on the page; developers see the cause in the console.
     console.error('[dsh-connect-doubao] client card failed to load (host provider unaffected):', error)
@@ -279,5 +368,6 @@ export function apply(ctx: DoubaoClientContext): void {
 }
 
 export { DoubaoQuotaCard } from './DoubaoQuotaCard.tsx'
+export { DoubaoComposerCredits, formatDoubaoCredits, activeCreditRow } from './DoubaoComposerCredits.tsx'
 export { DoubaoModelOptionLabel, DoubaoComposerRateControl } from './DoubaoRateControls.tsx'
 export { en, zh, translator } from './locales.ts'

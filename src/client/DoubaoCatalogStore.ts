@@ -7,13 +7,9 @@
  */
 import { useSyncExternalStore } from 'react'
 import {
-  DOUBAO_ACCOUNTS_PATH,
   DOUBAO_CATALOG_PATH,
-  DOUBAO_QUOTA_PATH,
-  type DoubaoAccountsView,
   type DoubaoCatalogView,
   type DoubaoModelEntry,
-  type DoubaoQuotaView,
 } from './contract.ts'
 
 const REFRESH_INTERVAL_MS = 60_000
@@ -127,17 +123,13 @@ export function setDoubaoCatalogSnapshot(next: DoubaoCatalogView | undefined): v
 function handleWindowActive(): void {
   if (typeof document !== 'undefined' && document.hidden) return
   void refreshDoubaoCatalog(false)
-  void refreshDoubaoComposerStatus(false)
 }
 
 function startPollingIfNeeded(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return
   if (intervalTimer === undefined) {
     intervalTimer = setInterval(() => {
-      if (!document.hidden) {
-        void refreshDoubaoCatalog(false)
-        void refreshDoubaoComposerStatus(false)
-      }
+      if (!document.hidden) void refreshDoubaoCatalog(false)
     }, REFRESH_INTERVAL_MS)
   }
   if (!listenersAttached) {
@@ -148,7 +140,7 @@ function startPollingIfNeeded(): void {
 }
 
 function stopPollingIfUnused(): void {
-  if (listeners.size > 0 || composerListeners.size > 0) return
+  if (listeners.size > 0) return
   if (intervalTimer !== undefined) {
     clearInterval(intervalTimer)
     intervalTimer = undefined
@@ -201,9 +193,6 @@ export function resetCatalogStoreForTests(): void {
   catalogSnapshot = undefined
   lastFetchedAt = 0
   inflight = undefined
-  composerSnapshot = undefined
-  composerInflight = undefined
-  composerLastFetchedAt = 0
   triggerBySession.clear()
   if (intervalTimer !== undefined) {
     clearInterval(intervalTimer)
@@ -224,103 +213,4 @@ export function useObservedTriggerModel(
     () => getObservedTriggerModel(sessionId),
     () => getObservedTriggerModel(sessionId),
   )
-}
-
-/* ------------------------------------------------------------------ *
- * Composer account + remaining credits (left of the model trigger)
- * ------------------------------------------------------------------ */
-
-/**
- * What the composer trigger shows beside the model name: the ACTIVE
- * account's display label and its remaining credits (`available` from the
- * quota view = package remaining + bonus remaining). Derived client-side
- * from the accounts + quota routes; both are allow-listed views.
- */
-export interface DoubaoComposerStatus {
-  accountLabel: string
-  available: number | null
-}
-
-const composerListeners = new Set<() => void>()
-let composerSnapshot: DoubaoComposerStatus | undefined
-let composerInflight: Promise<void> | undefined
-let composerLastFetchedAt = 0
-
-function emitComposer(): void {
-  for (const listener of composerListeners) listener()
-}
-
-async function fetchJson(path: string): Promise<unknown> {
-  const response = await fetch(path, { headers: { accept: 'application/json' } })
-  if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
-  return await response.json() as unknown
-}
-
-/**
- * Refresh the composer status from the accounts + quota routes. A transient
- * failure of either route keeps the prior snapshot (or leaves it undefined,
- * which renders no chip).
- */
-export async function refreshDoubaoComposerStatus(force = false): Promise<void> {
-  if (typeof fetch !== 'function') return
-  const now = Date.now()
-  if (!force && composerSnapshot !== undefined && now - composerLastFetchedAt < MIN_FOCUS_REFRESH_GAP_MS) {
-    return
-  }
-  if (composerInflight !== undefined) return composerInflight
-  composerInflight = (async () => {
-    try {
-      const [accountsResult, quotaResult] = await Promise.allSettled([
-        fetchJson(DOUBAO_ACCOUNTS_PATH),
-        fetchJson(DOUBAO_QUOTA_PATH),
-      ])
-      const accounts = accountsResult.status === 'fulfilled'
-        ? accountsResult.value as DoubaoAccountsView
-        : undefined
-      const quota = quotaResult.status === 'fulfilled'
-        ? quotaResult.value as DoubaoQuotaView
-        : undefined
-      const active = accounts?.accounts?.find((a) => a.active)
-        ?? accounts?.accounts?.[0]
-      if (active === undefined && quota === undefined) return
-      composerSnapshot = {
-        accountLabel: active?.nickname ?? active?.label ?? '',
-        available: quota?.available ?? null,
-      }
-      composerLastFetchedAt = Date.now()
-      emitComposer()
-    } catch {
-      /* keep prior snapshot */
-    } finally {
-      composerInflight = undefined
-    }
-  })()
-  return composerInflight
-}
-
-/** Seed the composer snapshot (settings card / tests). */
-export function setDoubaoComposerStatusSnapshot(next: DoubaoComposerStatus | undefined): void {
-  composerSnapshot = next
-  composerLastFetchedAt = next === undefined ? 0 : Date.now()
-  emitComposer()
-}
-
-function subscribeComposer(listener: () => void): () => void {
-  composerListeners.add(listener)
-  startPollingIfNeeded()
-  if (composerSnapshot === undefined) {
-    void refreshDoubaoComposerStatus(true)
-  }
-  return () => {
-    composerListeners.delete(listener)
-    stopPollingIfUnused()
-  }
-}
-
-function getComposerSnapshot(): DoubaoComposerStatus | undefined {
-  return composerSnapshot
-}
-
-export function useDoubaoComposerStatus(): DoubaoComposerStatus | undefined {
-  return useSyncExternalStore(subscribeComposer, getComposerSnapshot, getComposerSnapshot)
 }

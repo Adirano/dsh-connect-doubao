@@ -279,6 +279,9 @@ export interface DoubaoAuthView {
 /** Host route listing saved accounts and applying account actions. */
 export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao/accounts'
 
+/** Window event fired after accounts change from either UI surface. */
+export const DOUBAO_ACCOUNTS_CHANGED_EVENT = 'dsh-doubao-accounts-changed'
+
 /** Host route reporting daily check-in state and running the claim. */
 export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
 
@@ -330,6 +333,32 @@ export interface DoubaoCheckinView {
   date: string
   accounts: DoubaoAccountView[]
   results?: DoubaoCheckinResultView[]
+}
+
+/* ------------------------------------------------------------------ *
+ * Live remaining credits per account (composer capsule + popover)
+ * ------------------------------------------------------------------ */
+
+/** Host route returning live remaining credits for accounts. */
+export const DOUBAO_CREDITS_PATH = '/plugins/dsh-connect-doubao/credits'
+
+export interface DoubaoCreditAccountView {
+  id: string
+  label: string
+  /** Display name: account nickname when known, else its label. */
+  accountName: string
+  userIdTail: string | null
+  active: boolean
+  /** Remaining total (package + bonus) or null when the read failed. */
+  available: number | null
+  error: string | null
+}
+
+export interface DoubaoCreditsView {
+  ok: boolean
+  fetchedAt: number
+  activeId: string | null
+  accounts: DoubaoCreditAccountView[]
 }
 
 /* ------------------------------------------------------------------ *

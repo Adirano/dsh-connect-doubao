@@ -26,6 +26,7 @@ import {
   registerDoubaoStatsRoute,
   registerDoubaoAccountsRoute,
   registerDoubaoCheckinRoute,
+  registerDoubaoCreditsRoute,
 } from './doubao-status.ts'
 import { beijingToday, checkinAllAccounts } from './doubao-checkin.ts'
 import { autoCheckinOf } from './doubao-config.ts'
@@ -535,6 +536,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           },
         })
         const disposeCheckin = registerDoubaoCheckinRoute(webCtx)
+        const disposeCredits = registerDoubaoCreditsRoute(webCtx)
         ctx.effect(() => () => {
           disposeQuota()
           disposeCatalog()
@@ -543,6 +545,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           disposeStats()
           disposeAccounts()
           disposeCheckin()
+          disposeCredits()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao: web route registration failed', error)

@@ -31,6 +31,7 @@ import {
   DOUBAO_AUTH_PATH,
   DOUBAO_STATS_PATH,
   DOUBAO_ACCOUNTS_PATH,
+  DOUBAO_ACCOUNTS_CHANGED_EVENT,
   DOUBAO_CHECKIN_PATH,
   DOUBAO_AUTO_CHECKIN_FIELD,
   autoCheckinOf,
@@ -124,6 +125,12 @@ function useCardStyles(): void {
  * request that has no business flipping settings.
  */
 const WRITE_HEADERS = { 'x-dsh-doubao-write': '1' } as const
+
+/** Tell the composer credits capsule that accounts changed (browser only). */
+function announceAccountsChanged(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(DOUBAO_ACCOUNTS_CHANGED_EVENT))
+}
 
 async function readQuotaResponse(response: Response): Promise<DoubaoQuotaView> {
   if (!response.ok) {
@@ -754,6 +761,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         setAuthError(t('auth.loginFailed', { reason: view.detail ?? 'unknown error' }))
       } else {
         void onRefresh()
+        announceAccountsChanged()
       }
     } catch (error: unknown) {
       setAuthError(t('auth.loginFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
@@ -784,6 +792,15 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
   useEffect(() => { void loadAccounts() }, [loadAccounts])
 
+  // Refresh the accounts block when the composer credits capsule switches
+  // accounts (or another surface signs one in / removes one).
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onAccountsChanged = (): void => { void loadAccounts() }
+    window.addEventListener(DOUBAO_ACCOUNTS_CHANGED_EVENT, onAccountsChanged)
+    return () => window.removeEventListener(DOUBAO_ACCOUNTS_CHANGED_EVENT, onAccountsChanged)
+  }, [loadAccounts])
+
   const postAccountsAction = useCallback(async (body: Record<string, unknown>): Promise<void> => {
     setAccountsError(null)
     setAccountsBusy(true)
@@ -798,6 +815,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       setAccounts(detail)
       void loadAuth()
       void onRefresh()
+      announceAccountsChanged()
     } catch (error: unknown) {
       setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
     } finally {
@@ -816,6 +834,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       } else {
         void loadAccounts()
         void onRefresh()
+        announceAccountsChanged()
       }
     } catch (error: unknown) {
       setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))

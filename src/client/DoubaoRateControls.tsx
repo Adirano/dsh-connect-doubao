@@ -21,7 +21,6 @@ import {
   refreshDoubaoCatalog,
   resolveClientText,
   useDoubaoCatalog,
-  useDoubaoComposerStatus,
   useObservedTriggerModel,
 } from './DoubaoCatalogStore.ts'
 
@@ -116,7 +115,6 @@ export function DoubaoModelOptionLabel({
 }: ModelLabelSlotProps) {
   const isDoubao = isDoubaoProviderId(provider.id)
   const catalog = useDoubaoCatalog()
-  const composerStatus = useDoubaoComposerStatus()
 
   useEffect(() => {
     ensureDoubaoStyles()
@@ -148,33 +146,13 @@ export function DoubaoModelOptionLabel({
     )
   }
 
-  // Composer trigger: the active account + remaining credits sit LEFT of the
-  // model name (the capsule pattern the reference connectors use), while
-  // `DoubaoComposerRateControl` beside it shows the multiplier. Only the
-  // active account's label and the remaining total render — no ids beyond
-  // what the card already shows.
+  // Keep the composer trigger clean: `DoubaoComposerCredits` renders the
+  // clickable account/credits capsule immediately before the model picker
+  // (`conversation.input.right`), and `DoubaoComposerRateControl` sits beside
+  // the multiplier. This label carries only the model name.
   if (placement === 'trigger') {
-    const credits = composerStatus?.available === null || composerStatus?.available === undefined
-      ? null
-      : composerStatus.available.toLocaleString('en-US')
     return (
       <span className="dbq-picker-label">
-        {composerStatus !== undefined && composerStatus.accountLabel !== '' && (
-          <span
-            className="dbq-picker-account"
-            title={t('picker.accountCreditsTitle', {
-              account: composerStatus.accountLabel,
-              count: credits ?? '',
-            })}
-          >
-            <span className="dbq-picker-account-name">{composerStatus.accountLabel}</span>
-            {credits !== null && (
-              <span className="dbq-picker-account-credits">
-                {t('picker.remainingCredits', { count: credits })}
-              </span>
-            )}
-          </span>
-        )}
         <span className="dbq-picker-name">{model.name}</span>
       </span>
     )
