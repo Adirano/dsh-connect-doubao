@@ -34,6 +34,11 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync,
 import { tmpdir, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
+// The multi-account store (`./doubao-accounts.ts`) seals through this module,
+// and this module resolves the active account through it. The cycle is safe:
+// both sides only define functions at module scope and call each other at
+// request time, never during initialisation.
+import { loadActiveAccountCredentials, revokeActiveAccount } from './doubao-accounts.ts'
 
 export interface DoubaoCredentials {
   /** Cookie pairs ready for a `Cookie:` header. */
@@ -337,18 +342,90 @@ function browserCachePath(): string {
   return join(homedir(), '.dsh', BROWSER_CACHE_FILENAME)
 }
 
-/** Seal browser-harvested cookies to disk. Throws on a DPAPI failure. */
-export function saveBrowserCredentials(pairs: Map<string, string>): void {
+/** The plaintext payload sealed for a session, whatever file it ends up in. */
+function sessionPayload(pairs: Map<string, string>): string {
   const header = [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
-  const payload = JSON.stringify({
+  return JSON.stringify({
     savedAt: Date.now(),
     source: 'browser',
     header,
     pairs: [...pairs.entries()],
   })
-  const sealed = dpapiCall('protect', Buffer.from(payload, 'utf8'))
+}
+
+/** Seal browser-harvested cookies to disk. Throws on a DPAPI failure. */
+export function saveBrowserCredentials(pairs: Map<string, string>): void {
+  const sealed = dpapiCall('protect', Buffer.from(sessionPayload(pairs), 'utf8'))
   mkdirSync(dirname(browserCachePath()), { recursive: true })
   writeFileSync(browserCachePath(), sealed, { mode: 0o600 })
+}
+
+/**
+ * Seal a session into a base64 DPAPI blob for the multi-account store
+ * (`./doubao-accounts.ts`). Same payload and same DPAPI scope as the legacy
+ * single-account file — only the container differs. Throws on DPAPI failure.
+ */
+export function sealCredentials(pairs: Map<string, string>): string {
+  return dpapiCall('protect', Buffer.from(sessionPayload(pairs), 'utf8')).toString('base64')
+}
+
+/** The legacy single-account file's sealed bytes as base64, or undefined. */
+export function legacySealedBase64(): string | undefined {
+  try {
+    return readFileSync(browserCachePath()).toString('base64')
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Turn a sealed payload (already unprotected JSON text) into credentials.
+ * A payload without the core auth cookies is a HALF session — see the comment
+ * in `readBrowserCredentials` — so it reads as unusable here too.
+ */
+function credentialsFromPayload(parsed: { header?: unknown; pairs?: unknown }): DoubaoCredentials | undefined {
+  if (typeof parsed.header !== 'string' || !Array.isArray(parsed.pairs)) return undefined
+  const pairs = new Map<string, string>()
+  for (const entry of parsed.pairs) {
+    if (!Array.isArray(entry) || entry.length !== 2) continue
+    const [name, value] = entry as [unknown, unknown]
+    if (typeof name === 'string' && typeof value === 'string' && name !== '') pairs.set(name, value)
+  }
+  if (CORE_AUTH_COOKIE_NAMES.some((name) => !pairs.get(name))) return undefined
+  return { ok: true, header: parsed.header, pairs }
+}
+
+/** Unseal a multi-account store blob. Undefined when unusable. Never throws. */
+export function unsealCredentials(sealedBase64: string): DoubaoCredentials | undefined {
+  try {
+    const json = dpapiCall('unprotect', Buffer.from(sealedBase64, 'base64')).toString('utf8')
+    return credentialsFromPayload(JSON.parse(json) as { header?: unknown; pairs?: unknown })
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Which core cookies a sealed blob is missing, for an actionable broken-path
+ * message. Undefined when the blob does not decrypt at all (a DPAPI failure,
+ * not an incomplete session). Costs one unprotect; only called on the broken
+ * path, whose result the caller caches briefly.
+ */
+export function sealedMissingCoreCookies(sealedBase64: string): string[] | undefined {
+  try {
+    const json = dpapiCall('unprotect', Buffer.from(sealedBase64, 'base64')).toString('utf8')
+    const parsed = JSON.parse(json) as { pairs?: unknown }
+    if (!Array.isArray(parsed.pairs)) return undefined
+    const names = new Set<string>()
+    for (const entry of parsed.pairs) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string' && entry[1] !== '') {
+        names.add(entry[0])
+      }
+    }
+    return CORE_AUTH_COOKIE_NAMES.filter((name) => !names.has(name))
+  } catch {
+    return undefined
+  }
 }
 
 /** Read the sealed browser session along with a failure diagnosis when unusable. */
@@ -481,6 +558,23 @@ export function loadDoubaoCredentials(options: { force?: boolean } = {}): Doubao
     return cached.credentials
   }
 
+  // Multi-account store first: when an accounts file exists, its ACTIVE
+  // account is the session. A broken active account is reported as broken —
+  // falling back to the legacy file could silently serve a different account
+  // than the one the card shows as active.
+  const active = loadActiveAccountCredentials()
+  if (active?.kind === 'ok') {
+    cached = { at: now, credentials: active.credentials, ttlMs: CREDENTIAL_TTL_MS }
+    return active.credentials
+  }
+  if (active?.kind === 'broken') {
+    const credentials: DoubaoCredentials = {
+      ok: false, reason: active.reason, header: '', pairs: new Map(),
+    }
+    cached = { at: now, credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS }
+    return credentials
+  }
+
   const read = readBrowserCredentials()
   const credentials: DoubaoCredentials = read.ok
     ? read.credentials
@@ -517,5 +611,8 @@ export function invalidateCredentialCache(): void {
  */
 export function clearCredentialCache(): void {
   cached = undefined
+  // Both stores: the legacy file AND the active multi-account entry. Clearing
+  // only one would resurrect the rejected session through the other path.
+  revokeActiveAccount()
   clearBrowserCredentials()
 }

@@ -42,6 +42,8 @@ import {
 } from './doubao-catalog.ts'
 import { doubaoQuotaView, DOUBAO_QUOTA_PATH } from './doubao-status.ts'
 import { discoverAllCachedModels, liveModels } from './doubao-discovery.ts'
+import { checkinAllAccounts } from './doubao-checkin.ts'
+import { accountsView, ensureAccounts } from './doubao-accounts.ts'
 
 export type CheckStatus = 'ok' | 'fail' | 'skip'
 
@@ -380,6 +382,22 @@ async function runCli(): Promise<void> {
   if (process.argv.includes('--resume')) {
     clearRiskCircuit()
     process.stdout.write('已解除插件本地的风控冷却；下一次请求会真正发往豆包。\n')
+    return
+  }
+  if (process.argv.includes('--checkin')) {
+    const json = process.argv.includes('--json')
+    const force = process.argv.includes('--force')
+    const results = await checkinAllAccounts({ force })
+    if (json) {
+      process.stdout.write(JSON.stringify({ ok: results.every((r) => r.status !== 'failed'), accounts: accountsView(ensureAccounts()), results }, null, 2) + '\n')
+    } else {
+      for (const r of results) {
+        const points = r.reward === undefined ? '' : ` +${r.reward}`
+        process.stdout.write(`[${r.status}] ${r.label}${points}${r.error === undefined ? '' : ` — ${r.error}`}\n`)
+      }
+      if (results.length === 0) process.stdout.write('还没有保存任何账号，请先在豆包卡片里扫码登录。\n')
+    }
+    process.exitCode = results.every((r) => r.status !== 'failed') ? 0 : 1
     return
   }
   const json = process.argv.includes('--json')

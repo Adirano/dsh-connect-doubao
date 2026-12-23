@@ -4,8 +4,8 @@
  *
  * SCOPE (deliberately narrow): two quota bars with reset countdowns, the plan
  * name, the account status line, a refresh button with a 5-minute poll, four
- * distinct error states, and the model checklist. No account pool, no region
- * tabs, no credit multipliers, no check-in.
+ * distinct error states, the model checklist, and the saved-accounts list
+ * with the daily check-in claim. No region tabs, no credit multipliers.
  *
  * THE ONE HONESTY REQUIREMENT: Doubao is content-driven. The request body
  * carries `bot_id`, never a model id — the server picks the model after reading
@@ -30,6 +30,10 @@ import {
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
   DOUBAO_STATS_PATH,
+  DOUBAO_ACCOUNTS_PATH,
+  DOUBAO_CHECKIN_PATH,
+  DOUBAO_AUTO_CHECKIN_FIELD,
+  autoCheckinOf,
   classifyQuotaView,
   clampPercent,
   enabledModelIdsOf,
@@ -40,8 +44,11 @@ import {
 } from './contract.ts'
 import type {
   DoubaoAccountState,
+  DoubaoAccountsView,
   DoubaoAuthView,
   DoubaoCatalogView,
+  DoubaoCheckinResultView,
+  DoubaoCheckinView,
   DoubaoModelEntry,
   DoubaoQuotaView,
   DoubaoStatsView,
@@ -712,12 +719,14 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
   useEffect(() => { void loadAuth() }, [loadAuth])
 
-  const postAuth = useCallback(async (): Promise<DoubaoAuthView> => {
+  const postAuth = useCallback(async (mode?: 'add'): Promise<DoubaoAuthView> => {
     const response = await fetch(DOUBAO_AUTH_PATH, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
       // The route accepts exactly this one body; anything else is a 400.
-      body: JSON.stringify({ action: 'login' }),
+      // mode "add" clears the browser profile first so a DIFFERENT account
+      // can scan in as an additional saved account.
+      body: JSON.stringify(mode === 'add' ? { action: 'login', mode: 'add' } : { action: 'login' }),
     })
     const detail = await response.json().catch(
       () => ({ error: `HTTP ${String(response.status)}` }),
@@ -752,6 +761,104 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
       setAuthBusy(false)
     }
   }, [postAuth, onRefresh, t])
+
+  // ---- accounts & daily check-in --------------------------------------
+  const [accounts, setAccounts] = useState<DoubaoAccountsView | undefined>(undefined)
+  const [accountsBusy, setAccountsBusy] = useState(false)
+  const [accountsError, setAccountsError] = useState<string | null>(null)
+  const [checkinBusy, setCheckinBusy] = useState(false)
+  const [checkinResults, setCheckinResults] = useState<DoubaoCheckinResultView[] | undefined>(undefined)
+
+  const loadAccounts = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch(DOUBAO_ACCOUNTS_PATH, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      })
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+      setAccounts(await response.json() as DoubaoAccountsView)
+    } catch {
+      // The accounts block is additive; a failed read must not blank the card.
+    }
+  }, [])
+
+  useEffect(() => { void loadAccounts() }, [loadAccounts])
+
+  const postAccountsAction = useCallback(async (body: Record<string, unknown>): Promise<void> => {
+    setAccountsError(null)
+    setAccountsBusy(true)
+    try {
+      const response = await fetch(DOUBAO_ACCOUNTS_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify(body),
+      })
+      const detail = await response.json().catch(() => ({ error: `HTTP ${String(response.status)}` })) as DoubaoAccountsView & { error?: unknown }
+      if (!response.ok) throw new Error(String(detail.error ?? `HTTP ${String(response.status)}`))
+      setAccounts(detail)
+      void loadAuth()
+      void onRefresh()
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setAccountsBusy(false)
+    }
+  }, [loadAuth, onRefresh, t])
+
+  /** Sign in ANOTHER account and save it alongside the existing ones. */
+  const addAccount = useCallback(async (): Promise<void> => {
+    setAccountsError(null)
+    setAccountsBusy(true)
+    try {
+      const view = await postAuth('add')
+      if (!view.signedIn) {
+        setAccountsError(t('accounts.actionFailed', { reason: view.detail ?? 'unknown error' }))
+      } else {
+        void loadAccounts()
+        void onRefresh()
+      }
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setAccountsBusy(false)
+    }
+  }, [loadAccounts, onRefresh, postAuth, t])
+
+  /** Claim today's grant: one account when given, otherwise every account. */
+  const runCheckin = useCallback(async (accountId?: string): Promise<void> => {
+    setAccountsError(null)
+    setCheckinBusy(true)
+    setCheckinResults(undefined)
+    try {
+      const response = await fetch(DOUBAO_CHECKIN_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify(accountId === undefined ? { action: 'checkin' } : { action: 'checkin', accountId }),
+      })
+      const detail = await response.json().catch(() => ({ error: `HTTP ${String(response.status)}` })) as DoubaoCheckinView & { error?: unknown }
+      if (!response.ok) throw new Error(String(detail.error ?? `HTTP ${String(response.status)}`))
+      setCheckinResults(detail.results)
+      setAccounts((prev) => prev === undefined ? prev : { ...prev, accounts: detail.accounts })
+      void onRefresh()
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setCheckinBusy(false)
+    }
+  }, [onRefresh, t])
+
+  const autoCheckinOn = autoCheckinOf(configured)
+  const onToggleAutoCheckin = useCallback(async (next: boolean): Promise<void> => {
+    setAccountsError(null)
+    try {
+      const committed = autoCheckinOf(await persistField(DOUBAO_AUTO_CHECKIN_FIELD, next))
+      if (committed !== next) {
+        setAccountsError(t('accounts.actionFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
+      }
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [persistField, t])
 
   // ---- render -----------------------------------------------------------
   const state: DoubaoAccountState = classifyQuotaView(quota, {
@@ -1005,6 +1112,108 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           </button>
         </div>
         {authError !== null && <span className="dbq-error">{authError}</span>}
+      </div>
+
+      {/* ---- accounts & daily check-in ---- */}
+      <div className="dbq-section">
+        <div className="dbq-section-title">
+          <span>{t('accounts.title')}</span>
+          <span className="dbq-count">
+            {accounts === undefined ? '—' : t('accounts.count', { count: accounts.accounts.length })}
+          </span>
+        </div>
+        {accounts !== undefined && accounts.accounts.length === 0 && (
+          <div className="dbq-note">{t('accounts.empty')}</div>
+        )}
+        {(accounts?.accounts ?? []).map((account) => {
+          const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date())
+          const last = account.lastCheckin
+          const checkinText = last === null || last.date !== today
+            ? t('accounts.checkinPending')
+            : last.status === 'failed' ? t('accounts.checkinFailed') : t('accounts.checkedIn')
+          return (
+            <div className="dbq-row" key={account.id}>
+              <div className="dbq-row-head">
+                <span className="dbq-label">
+                  {account.label}
+                  {account.nickname !== null && account.nickname !== '' ? ` · ${account.nickname}` : ''}
+                  {account.userIdTail !== null ? ` (…${account.userIdTail})` : ''}
+                  {account.active ? ` · ${t('accounts.active')}` : ''}
+                </span>
+                <span className="dbq-meta">{checkinText}</span>
+              </div>
+              <div className="dbq-actions">
+                {!account.active && (
+                  <button
+                    type="button"
+                    className="dbq-btn"
+                    disabled={!canWrite || accountsBusy}
+                    onClick={() => void postAccountsAction({ action: 'activate', accountId: account.id })}
+                  >
+                    {t('accounts.activate')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="dbq-btn"
+                  disabled={!canWrite || checkinBusy}
+                  onClick={() => void runCheckin(account.id)}
+                >
+                  {t('checkin.run')}
+                </button>
+                <button
+                  type="button"
+                  className="dbq-btn"
+                  disabled={!canWrite || accountsBusy}
+                  onClick={() => void postAccountsAction({ action: 'remove', accountId: account.id })}
+                >
+                  {t('accounts.remove')}
+                </button>
+              </div>
+            </div>
+          )
+        })}
+        <div className="dbq-actions">
+          <button
+            type="button"
+            className="dbq-btn"
+            onClick={() => void addAccount()}
+            disabled={!canWrite || accountsBusy || authBusy}
+          >
+            {accountsBusy ? t('accounts.adding') : t('accounts.add')}
+          </button>
+          <button
+            type="button"
+            className="dbq-btn dbq-primary"
+            onClick={() => void runCheckin()}
+            disabled={!canWrite || checkinBusy || (accounts?.accounts.length ?? 0) === 0}
+          >
+            {checkinBusy ? t('checkin.running') : t('checkin.run')}
+          </button>
+        </div>
+        <div className="dbq-note">{t('checkin.note')}</div>
+        <label className="dbq-model">
+          <input
+            type="checkbox"
+            checked={autoCheckinOn}
+            disabled={!canWrite}
+            onChange={event => void onToggleAutoCheckin(event.currentTarget.checked)}
+          />
+          <span className="dbq-model-main">
+            <span className="dbq-model-name"><span>{t('checkin.autoToggle')}</span></span>
+          </span>
+        </label>
+        {(checkinResults ?? []).map((result) => (
+          <div className="dbq-note" key={result.accountId}>
+            {result.label}:{' '}
+            {result.status === 'claimed'
+              ? t('checkin.claimed', { reward: result.reward ?? 200 })
+              : result.status === 'already' || result.status === 'skipped'
+                ? t('checkin.already', { reward: result.reward === undefined ? '' : ` +${result.reward}` })
+                : t('checkin.failed', { reason: result.error ?? result.status })}
+          </div>
+        ))}
+        {accountsError !== null && <span className="dbq-error">{accountsError}</span>}
       </div>
 
       {/* ---- model checklist ---- */}

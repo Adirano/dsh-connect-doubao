@@ -21,9 +21,23 @@ import {
   saveBrowserCredentials,
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
+import {
+  accountsView,
+  ensureAccounts,
+  removeAccount,
+  renameAccount,
+  setActiveAccount,
+  upsertAccountFromPairs,
+} from './doubao-accounts.ts'
+import {
+  beijingToday,
+  checkinAccount,
+  checkinAllAccounts,
+  type CheckinAccountResult,
+} from './doubao-checkin.ts'
 import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
-import { invalidateRenewals } from './doubao-upstream.ts'
+import { fetchAccountIdentity, invalidateRenewals } from './doubao-upstream.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
 
@@ -35,6 +49,12 @@ export const DOUBAO_CATALOG_PATH = '/plugins/dsh-connect-doubao/catalog'
 
 /** Route serving live runtime session & token usage statistics. */
 export const DOUBAO_STATS_PATH = '/plugins/dsh-connect-doubao/stats'
+
+/** Route serving the multi-account list and its management actions. */
+export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao/accounts'
+
+/** Route serving daily check-in status and the batch claim action. */
+export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
 
 /** Hostnames an inbound browser request may come from. */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -299,7 +319,7 @@ export interface SettingsLike {
  * with the client-cookie path, and a field with no writer only invites a
  * half-applied change: it would land on disk but reach nothing until a restart.
  */
-const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation'])
+const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'autoCheckin'])
 
 /** Read and parse a JSON request body, bounded. */
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -593,15 +613,19 @@ export function registerDoubaoAuthRoute(
         json(res, 400, { error: safeMessage(error) })
         return
       }
-      const payload = (body ?? {}) as { action?: unknown }
+      const payload = (body ?? {}) as { action?: unknown; mode?: unknown }
       if (payload.action !== 'login') {
         json(res, 400, { error: 'action must be "login"' })
         return
       }
+      // mode "add" = sign in ANOTHER account: clear the browser profile's
+      // cookies first so a different account can scan. Default (replace)
+      // refreshes the matching/active account.
+      const addAccount = payload.mode === 'add'
 
       let result
       try {
-        result = await browserLogin()
+        result = await browserLogin({ fresh: addAccount })
       } catch (error: unknown) {
         json(res, 200, { ...authView(), signedIn: false, detail: safeMessage(error) } satisfies DoubaoAuthView)
         return
@@ -615,6 +639,13 @@ export function registerDoubaoAuthRoute(
       }
       try {
         saveBrowserCredentials(result.pairs)
+        // Land the scan in the multi-account store: matched by stable user
+        // id (or the uid_tt cookie) it refreshes that account; a different
+        // account becomes its own entry. Either way it becomes active.
+        const header = result.header
+          ?? [...result.pairs.entries()].map(([n, v]) => `${n}=${v}`).join('; ')
+        const identity = await fetchAccountIdentity({ ok: true, header, pairs: result.pairs })
+        upsertAccountFromPairs({ pairs: result.pairs, userId: identity.userId, nickname: identity.nickname })
         // The scan may have landed on a different account than the rejected
         // session it replaces, so every derived read is stale the moment it lands.
         invalidateCredentialCache()
@@ -681,6 +712,150 @@ export function registerDoubaoStatsRoute(
       try {
         deps.reset?.()
         json(res, 200, deps.read())
+      } catch (error: unknown) {
+        json(res, 500, { ok: false, error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/**
+ * Register the multi-account route.
+ *
+ * GET returns the allow-listed accounts view. POST accepts
+ * `{action:'activate'|'remove'|'rename', accountId, label?}` — all writes,
+ * so all require the write header like every other mutation here. Switching
+ * or removing the active account changes whose session the provider runs on,
+ * so credential/quota/discovery caches drop and the host adapter is told via
+ * `deps.onAccountChanged`.
+ */
+export function registerDoubaoAccountsRoute(
+  ctx: { webServer: WebServerLike },
+  deps: { onAccountChanged?: () => void } = {},
+): () => void {
+  const notify = () => {
+    invalidateCredentialCache()
+    invalidateRenewals()
+    invalidateQuotaCache()
+    invalidateDiscovery()
+    deps.onAccountChanged?.()
+  }
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_ACCOUNTS_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+
+      if (req.method === 'GET') {
+        json(res, 200, accountsView(ensureAccounts()))
+        return
+      }
+
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as { action?: unknown; accountId?: unknown; label?: unknown }
+      const accountId = typeof payload.accountId === 'string' ? payload.accountId : undefined
+      if (accountId === undefined) {
+        json(res, 400, { error: 'accountId is required' })
+        return
+      }
+      try {
+        if (payload.action === 'activate') {
+          setActiveAccount(accountId)
+        } else if (payload.action === 'remove') {
+          removeAccount(accountId)
+        } else if (payload.action === 'rename') {
+          if (typeof payload.label !== 'string') {
+            json(res, 400, { error: 'label is required' })
+            return
+          }
+          renameAccount(accountId, payload.label)
+        } else {
+          json(res, 400, { error: 'action must be "activate", "remove" or "rename"' })
+          return
+        }
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      notify()
+      json(res, 200, accountsView(ensureAccounts()))
+    },
+  })
+}
+
+/**
+ * Register the daily check-in route.
+ *
+ * GET returns today's per-account check-in state. POST
+ * `{action:'checkin', accountId?, force?}` runs the disposable-browser claim
+ * for one account (or every account when `accountId` is omitted). Each run
+ * launches a real headless browser and takes tens of seconds per account, so
+ * the request is held open like the login route. Write-guarded: a hostile
+ * tab must not be able to drive browsers on the user's machine.
+ */
+export function registerDoubaoCheckinRoute(
+  ctx: { webServer: WebServerLike },
+): () => void {
+  const view = (results?: CheckinAccountResult[]) => ({
+    ok: true,
+    date: beijingToday(),
+    accounts: accountsView(ensureAccounts()).accounts,
+    ...(results === undefined ? {} : { results }),
+  })
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CHECKIN_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+
+      if (req.method === 'GET') {
+        json(res, 200, view())
+        return
+      }
+
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as { action?: unknown; accountId?: unknown; force?: unknown }
+      if (payload.action !== 'checkin') {
+        json(res, 400, { error: 'action must be "checkin"' })
+        return
+      }
+      const force = payload.force === true
+      try {
+        let results: CheckinAccountResult[]
+        if (typeof payload.accountId === 'string' && payload.accountId !== '') {
+          const hit = ensureAccounts()?.accounts.find((a) => a.id === payload.accountId)
+          if (hit === undefined) {
+            json(res, 400, { error: 'account not found' })
+            return
+          }
+          results = [await checkinAccount(hit, { force })]
+        } else {
+          results = await checkinAllAccounts({ force })
+        }
+        // The grant lands in the bonus window; the cached quota reading is
+        // stale the moment a claim succeeds.
+        invalidateQuotaCache()
+        json(res, 200, view(results))
       } catch (error: unknown) {
         json(res, 500, { ok: false, error: safeMessage(error) })
       }

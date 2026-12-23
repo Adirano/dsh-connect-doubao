@@ -24,7 +24,12 @@ import {
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
   registerDoubaoStatsRoute,
+  registerDoubaoAccountsRoute,
+  registerDoubaoCheckinRoute,
 } from './doubao-status.ts'
+import { beijingToday, checkinAllAccounts } from './doubao-checkin.ts'
+import { autoCheckinOf } from './doubao-config.ts'
+import { invalidateQuotaCache } from './doubao-quota.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
 import type { WebServerLike } from './doubao-status.ts'
@@ -219,7 +224,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '' }): void {
+export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', autoCheckin: false }): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -300,6 +305,36 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     // The shim's port is ephemeral and resolved per model read, so the first
     // snapshot after startup already points at the live port.
     invalidate()
+
+    // Daily auto check-in (opt-in): once per Beijing day, claim every
+    // account's grant through the official page. The per-account result is
+    // recorded on the account, so a failure simply retries on the next tick;
+    // a success is never repeated the same day (the browser run also sees
+    // the server-side "already" state). Runs in the background and never
+    // throws into the provider path.
+    let autoCheckinRunning = false
+    let autoCheckinDay = ''
+    const autoCheckinTimer = setInterval(() => {
+      if (disposed || autoCheckinRunning || !autoCheckinOf(current)) return
+      const today = beijingToday()
+      if (autoCheckinDay === today) return
+      autoCheckinDay = today
+      autoCheckinRunning = true
+      void checkinAllAccounts()
+        .then((results) => {
+          if (results.some((r) => r.status === 'claimed' || r.status === 'already')) invalidateQuotaCache()
+          // A day with any failure retries on the next tick instead of
+          // being marked done.
+          if (results.some((r) => r.status === 'failed')) autoCheckinDay = ''
+        })
+        .catch((error: unknown) => {
+          autoCheckinDay = ''
+          ctx.logger.error('dsh-connect-doubao: auto check-in failed', error)
+        })
+        .finally(() => { autoCheckinRunning = false })
+    }, 60_000)
+    autoCheckinTimer.unref?.()
+    ctx.effect(() => () => clearInterval(autoCheckinTimer))
 
     // Populate the live HTTP model catalog asynchronously so pure browser-login
     // installs (with no desktop Preferences file) still see the full model list.
@@ -474,6 +509,8 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
                 next.enabledModelIds = value.filter((id): id is string => typeof id === 'string')
               } else if (field === 'toolEmulation' && typeof value === 'boolean') {
                 next.toolEmulation = value
+              } else if (field === 'autoCheckin' && typeof value === 'boolean') {
+                next.autoCheckin = value
               }
               onSettingsChanged(next)
             },
@@ -490,12 +527,22 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           read: () => shim?.stats() ?? stats.snapshot(0),
           reset: () => { shim?.resetStats(); if (shim === undefined) stats.reset() },
         })
+        const disposeAccounts = registerDoubaoAccountsRoute(webCtx, {
+          onAccountChanged: () => {
+            void refreshDiscovery({ force: true }).then(() => {
+              notifyAdapters()
+            }).catch(() => {})
+          },
+        })
+        const disposeCheckin = registerDoubaoCheckinRoute(webCtx)
         ctx.effect(() => () => {
           disposeQuota()
           disposeCatalog()
           disposeSave()
           disposeAuth()
           disposeStats()
+          disposeAccounts()
+          disposeCheckin()
         })
       } catch (error: unknown) {
         ctx.logger.error('dsh-connect-doubao: web route registration failed', error)

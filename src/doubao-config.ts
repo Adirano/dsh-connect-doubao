@@ -58,6 +58,23 @@ export interface DoubaoSettings {
    * `Default\Network\Cookies`) before it is stored.
    */
   profileDir: string
+  /**
+   * Claim the daily check-in grant (+200 bonus points) automatically.
+   *
+   * Default OFF: a check-in launches a disposable headless browser against the
+   * official activity page, which is heavier than a plain HTTP call. When ON,
+   * the plugin runs the batch once per Beijing calendar day for every saved
+   * account (each account at most once per day; failures retry next round).
+   */
+  autoCheckin: boolean
+}
+
+/** The settings field holding the daily auto check-in switch. */
+export const AUTO_CHECKIN_FIELD = 'autoCheckin'
+
+/** Read the auto check-in switch out of an arbitrary config snapshot; default OFF. */
+export function autoCheckinOf(config: unknown): boolean {
+  return (config as { autoCheckin?: unknown } | undefined)?.autoCheckin === true
 }
 
 /** The settings field holding the tool-emulation switch. */
@@ -128,6 +145,8 @@ export const Config: z<DoubaoSettings> = z.object({
     .description('使用提示词模拟工具调用（OpenAI tools → doubao-tool 围栏 → tool_calls），让豆包及客户端接入的第三方模型能驱动 Harness 的本地工具。默认开启。'),
   profileDir: asVolatile(z.string().default(''))
     .description('豆包客户端 User Data 目录。留空表示自动探测（%LOCALAPPDATA%、%APPDATA%、运行中客户端的 --user-data-dir、全盘扫描）。只有当豆包把数据放在自动探测找不到的位置时才需要填。'),
+  autoCheckin: asVolatile(z.boolean().default(false))
+    .description('每天自动领取豆包「每日签到」额度（+200）：按北京时间日界，每个账号每天最多一次；失败会在下一轮重试。默认关闭。'),
 })
 
 /**

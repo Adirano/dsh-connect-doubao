@@ -54,6 +54,14 @@ export interface BrowserLoginOptions {
   timeoutMs?: number
   /** Called with progress text; the route does not need it, the CLI does. */
   onProgress?: (message: string) => void
+  /**
+   * Clear the persistent profile's cookies first, forcing a fresh scan.
+   *
+   * Required for "add another account": the profile otherwise still holds the
+   * previous account's valid session and the loop below returns it instantly
+   * without ever showing a login screen.
+   */
+  fresh?: boolean
 }
 
 export interface BrowserLoginResult {
@@ -391,6 +399,7 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
 
     let lastNote = 0
     let checkedInitial = false
+    let freshCleared = options.fresh !== true
     let preferredWaitStartedAt: number | undefined
     while (Date.now() < deadline) {
       if (!attachedExisting && childExited) {
@@ -409,6 +418,16 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
         continue
       }
       let pairs = pickPairs(cookies)
+
+      // Adding another account: drop the profile's current session once so the
+      // page presents a login screen for a DIFFERENT account to scan.
+      if (!freshCleared) {
+        freshCleared = true
+        say('已清理上一个账号的登录态，请在窗口里扫码登录要添加的账号…')
+        await clearCookiesAndReload(wsUrl, activePort)
+        await sleep(1200)
+        continue
+      }
 
       // If the persistent profile already held a stale/rejected or incomplete
       // session on startup, clear it once so the official page presents a clean

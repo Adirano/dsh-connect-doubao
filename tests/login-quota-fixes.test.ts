@@ -97,6 +97,11 @@ describe('login & DPAPI credential fixes', () => {
       ])
       saveBrowserCredentials(incomplete)
       expect(loadBrowserCredentials()).toBeUndefined()
+      // The multi-account store is authoritative once it exists (the first
+      // load migrated the core-only legacy seal into account #1), so remove
+      // it to exercise the legacy single-file rejection path this test pins.
+      rmSync(join(home, '.dsh', 'doubao-accounts.json'), { force: true })
+      invalidateCredentialCache()
       const failed = loadDoubaoCredentials({ force: true })
       expect(failed.ok).toBe(false)
       expect(failed.reason).toContain('uid_tt')

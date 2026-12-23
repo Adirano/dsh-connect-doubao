@@ -273,6 +273,66 @@ export interface DoubaoAuthView {
 }
 
 /* ------------------------------------------------------------------ *
+ * Accounts & daily check-in
+ * ------------------------------------------------------------------ */
+
+/** Host route listing saved accounts and applying account actions. */
+export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao/accounts'
+
+/** Host route reporting daily check-in state and running the claim. */
+export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
+
+/** Settings field holding the daily auto check-in switch. */
+export const DOUBAO_AUTO_CHECKIN_FIELD = 'autoCheckin'
+
+/** Read the auto check-in switch out of a settings snapshot; default OFF. */
+export function autoCheckinOf(configured: unknown): boolean {
+  return (configured as { autoCheckin?: unknown } | undefined)?.autoCheckin === true
+}
+
+export interface DoubaoCheckinRecordView {
+  date: string
+  at: number
+  status: 'claimed' | 'already' | 'failed'
+  reward?: number
+  error?: string
+}
+
+export interface DoubaoAccountView {
+  id: string
+  label: string
+  nickname: string | null
+  userIdTail: string | null
+  active: boolean
+  inPool: boolean
+  savedAt: number
+  lastCheckin: DoubaoCheckinRecordView | null
+}
+
+export interface DoubaoAccountsView {
+  ok: boolean
+  activeAccountId: string | null
+  autoSwitch: boolean
+  accounts: DoubaoAccountView[]
+}
+
+export interface DoubaoCheckinResultView {
+  accountId: string
+  label: string
+  status: 'claimed' | 'already' | 'failed' | 'unavailable' | 'skipped'
+  reward: number | undefined
+  date: string
+  error?: string
+}
+
+export interface DoubaoCheckinView {
+  ok: boolean
+  date: string
+  accounts: DoubaoAccountView[]
+  results?: DoubaoCheckinResultView[]
+}
+
+/* ------------------------------------------------------------------ *
  * Session & token stats
  * ------------------------------------------------------------------ */
 

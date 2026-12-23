@@ -2462,6 +2462,45 @@ export function describeDoubaoFailure(error: unknown): string {
   return `豆包请求失败：${(error as Error)?.message ?? String(error)}`
 }
 
+/**
+ * Stable identity for one session, for the multi-account store: the numeric
+ * user id (matched against the `uid_tt` cookie on re-login) and the display
+ * name. Best-effort — an unreachable endpoint yields empty fields, never a
+ * throw, because a login that already succeeded must not fail on decoration.
+ */
+export async function fetchAccountIdentity(
+  credentials: DoubaoCredentials,
+): Promise<{ userId: string | undefined; nickname: string | undefined }> {
+  const empty = { userId: undefined, nickname: undefined } as const
+  if (!credentials.ok) return empty
+  try {
+    const url = buildQueryUrl(ACCOUNT_ENDPOINT)
+    const headers = buildHeaders(credentials)
+    delete headers['content-type']
+    delete headers['last-event-id']
+    const response = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(10_000) })
+    if (!response.ok) return empty
+    const payload = (await response.json()) as {
+      data?: {
+        user_id?: unknown; user_id_str?: unknown; uid?: unknown
+        name?: unknown; screen_name?: unknown; nickname?: unknown
+      }
+    }
+    const data = payload.data
+    if (data === undefined) return empty
+    const rawId = data.user_id_str ?? data.user_id ?? data.uid
+    const userId = typeof rawId === 'string' && rawId !== ''
+      ? rawId
+      : typeof rawId === 'number' && Number.isSafeInteger(rawId) && rawId > 0
+        ? String(rawId)
+        : undefined
+    const rawName = data.name ?? data.screen_name ?? data.nickname
+    return { userId, nickname: typeof rawName === 'string' && rawName !== '' ? rawName : undefined }
+  } catch {
+    return empty
+  }
+}
+
 /** Quick reachability probe that does not consume any inference quota. */
 export async function probeAccount(credentials: DoubaoCredentials): Promise<{ ok: boolean; detail: string }> {
   if (!credentials.ok) return { ok: false, detail: credentials.reason ?? 'no credentials' }
