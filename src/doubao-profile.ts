@@ -270,7 +270,6 @@ function scanForProfiles(
  */
 export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLocation[] {
   const platform = deps.platform ?? process.platform
-  if (platform !== 'win32') return []
   const env = deps.env ?? process.env
   const now = deps.now ?? Date.now
   const out: DoubaoProfileLocation[] = []
@@ -294,6 +293,11 @@ export function listDoubaoProfiles(deps: ProfileProbeDeps = {}): DoubaoProfileLo
   // 1. explicit environment variable
   const override = env[PROFILE_ENV]
   if (typeof override === 'string') push(resolveUserProvided(override), 'env')
+
+  // Automatic browsing of the Doubao desktop client's data is Windows-only.
+  // Linux/macOS hosts can still point at a profile they manage themselves
+  // through the settings `profileDir` field or `DSH_DOUBAO_PROFILE`.
+  if (platform !== 'win32') return out
 
   // 2. the documented layout (free)
   for (const base of deps.appDataBases ?? defaultAppDataBases(env)) {

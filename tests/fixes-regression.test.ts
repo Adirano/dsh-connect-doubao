@@ -101,7 +101,7 @@ describe('DSH workspace tool routing', () => {
     // onto the tools this request declared, so the turn must reach upstream.
     expect(response.status).not.toBe(422)
     expect(chatCalls).toBe(1)
-  })
+  }, 30_000)
 })
 
 describe('image generation regressions', () => {

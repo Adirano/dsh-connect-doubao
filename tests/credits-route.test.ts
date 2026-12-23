@@ -88,7 +88,7 @@ async function call(url: string): Promise<{ status: number; json: Record<string,
 }
 
 describe('GET /plugins/dsh-connect-doubao/credits', () => {
-  it.skipIf(process.platform !== 'win32')('returns the active account balance and all-account table', async () => {
+  it('returns the active account balance and all-account table', async () => {
     mkdirSync(join(home, '.dsh'), { recursive: true })
     const sealed1 = sealCredentials(pairsFor('111'))
     const sealed2 = sealCredentials(pairsFor('222'))

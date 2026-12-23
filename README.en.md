@@ -4,8 +4,9 @@
 > **「工作任务」 (task-mode) models** (2.1 Lite / 2.1 Pro / Auto, which spend the paid
 > membership quota), **Seedream image generation**, plus a **read-only** quota panel
 > (5-hour window / weekly window / activity grant, each with a reset countdown).
-> There is exactly one way in: **one browser QR sign-in**. Windows x64 only — the
-> session is sealed locally with Windows DPAPI.
+> There is exactly one way in: **one browser QR sign-in**. Supports Windows x64 and Linux —
+> the session is sealed with Windows DPAPI on Windows, or with a local `0600` key +
+> AES-256-GCM on Linux.
 
 [![npm version](https://img.shields.io/npm/v/dsh-connect-doubao.svg)](https://www.npmjs.com/package/dsh-connect-doubao)
 [![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
@@ -22,15 +23,17 @@ neither required nor read.**
 
 Pressing 「重新登录」 in the card opens a dedicated Chromium window on Doubao's login
 page. Once you scan the code (or finish the phone-verification flow) the plugin
-pulls the session cookies over CDP and seals them with Windows DPAPI into
-`%USERPROFILE%\.dsh\doubao-credentials-browser.dpapi`. Only that one moment needs a
-human; everything after it is plain HTTP.
+pulls the session cookies over CDP and seals them into
+`~/.dsh/doubao-credentials-browser.dpapi`: Windows uses current-user DPAPI; Linux uses
+AES-256-GCM with `~/.dsh/doubao-credentials.key` (mode `0600`). Only that one moment needs
+a human; everything after it is plain HTTP.
 
 | Requirement | Notes |
 | --- | --- |
 | **One QR sign-in** | Otherwise the card reports "not signed in" and the provider is unavailable |
-| **Windows** | Sealing relies on Windows DPAPI. **macOS / Linux are not supported** |
-| Chrome or Edge installed | That window IS the sign-in surface; the default install path is enough |
+| **Windows x64** | Session sealed with Windows DPAPI |
+| **Linux** | Session sealed with a local key + AES-256-GCM; interactive sign-in needs a Chromium-family browser (Chrome / Chromium / Edge) and a graphical display (`DISPLAY` or `WAYLAND_DISPLAY`; use X11 forwarding / VNC / Xvfb on headless servers). Daily check-in uses a disposable headless browser and needs no display |
+| Chrome / Edge / Chromium installed | That window IS the sign-in surface; on Linux common install paths and `PATH` are searched, or set `CHROME_PATH` / `BROWSER` |
 | Some subscription quota | A free account connects too, but the quota is small |
 
 With no session the plugin fails loudly ("还没有浏览器登录态…") rather than silently.
@@ -173,8 +176,8 @@ DSH (pi-ai provider)
 ```
 
 1. **Credentials** come only from the browser sign-in: one CDP `Storage.getCookies`
-   call, sealed immediately with Windows DPAPI into
-   `~/.dsh/doubao-credentials-browser.dpapi`. The values reach the outbound request
+   call, sealed immediately with platform sealing (Windows DPAPI / Linux local-key
+   AES-256-GCM) into `~/.dsh/doubao-credentials-browser.dpapi`. The values reach the outbound request
    header and nothing else — never logs, argv, the environment or another file.
 2. **Provider** translates pi-ai's OpenAI-shaped request into Doubao's dialect
    (`bot_id` + `reasoning_effort`).
@@ -230,8 +233,8 @@ plugin marketplace and what keeps runtime types consistent.
 | Platform | Status |
 | --- | --- |
 | **Windows x64** | ✅ **verified on real hardware** |
-| macOS | ❌ unsupported (DPAPI is Windows-only) |
-| Linux | ❌ unsupported (same) |
+| **Linux x64** | ✅ supported (sign-in needs Chromium-family browser + display; check-in runs headless) |
+| macOS | ❌ not supported |
 
 **Session** — one source only (`src/doubao-auth.ts` + `src/doubao-auth-browser.ts`):
 
@@ -240,9 +243,11 @@ plugin marketplace and what keeps runtime types consistent.
 2. you scan the code, and the plugin collects every cookie with one CDP
    `Storage.getCookies` call;
 3. only the Doubao/Bytedance cookies are kept, and only if all 9 required session
-   cookies are there; the result is sealed with Windows DPAPI into
-   `%USERPROFILE%\.dsh\doubao-credentials-browser.dpapi` (current-user scope — another
-   account or machine cannot open it);
+   cookies are there; the result is sealed into
+   `~/.dsh/doubao-credentials-browser.dpapi`: Windows uses current-user DPAPI (another
+   Windows account cannot open it); Linux uses AES-256-GCM with a random 256-bit key in
+   `~/.dsh/doubao-credentials.key` (mode `0600`, created on first use — readable by the
+   same user, weaker than DPAPI);
 4. every later request reads that file, cached in-process for 10 minutes.
 
 **Why the client's cookie jar is no longer decrypted.** While the Doubao client runs it
@@ -330,10 +335,17 @@ npm run check       # all of the above
    own business — sending an invented key still returns HTTP 200, so the field is not
    validated. What 0.4.1 offers is **the whole task-mode request shape for a given
    key** (verified to answer), not a guarantee that Pro rather than Lite did the work.
-5. **Windows only** — the session is sealed with DPAPI. The Doubao app does **not**
-   have to be installed: the session comes from the browser sign-in. `User Data` is only
-   read for model discovery and the task-mode workspace (see the lookup above); when it
-   is missing the workspace falls back to a temp directory and the session is unaffected.
+5. **Platforms: Windows x64 and Linux x64 (macOS not supported).** The Doubao app does
+   **not** have to be installed: the session comes from the browser sign-in. On Linux,
+   interactive sign-in needs a Chromium-family browser (Chrome / Chromium / Edge) and a
+   graphical display (`DISPLAY` or `WAYLAND_DISPLAY`); headless servers need X11
+   forwarding / VNC / Xvfb. Linux seals the session with AES-256-GCM using
+   `~/.dsh/doubao-credentials.key` (mode `0600`; readable by the same user, weaker than
+   DPAPI). Running as root or setting `DSH_DOUBAO_NO_SANDBOX=1` adds `--no-sandbox` to
+   the spawned browser. `User Data` is only read for model discovery and the task-mode
+   workspace; on Linux only an explicit `profileDir` / `DSH_DOUBAO_PROFILE` is used, and
+   when missing the workspace falls back to a temp directory and model discovery to the
+   static catalog — the session is unaffected.
 6. **Risk-control sliders cannot be automated.** When one fires, complete it in the
    sign-in window that just opened, then press 「重新登录」 again.
 7. **No image input.** The provider sends text blocks only.

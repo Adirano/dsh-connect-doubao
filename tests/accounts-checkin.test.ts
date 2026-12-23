@@ -27,13 +27,19 @@ import { readStoredSettings, writeStoredSetting } from '../src/doubao-store.ts'
 
 let dir: string
 let file: string
+let savedKeyFile: string | undefined
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'doubao-accounts-'))
   file = join(dir, 'doubao-accounts.json')
+  savedKeyFile = process.env.DSH_DOUBAO_KEY_FILE
+  // Non-Windows sealing writes a per-user key: keep tests out of the real home.
+  process.env.DSH_DOUBAO_KEY_FILE = join(dir, 'doubao-credentials.key')
 })
 
 afterEach(() => {
+  if (savedKeyFile === undefined) delete process.env.DSH_DOUBAO_KEY_FILE
+  else process.env.DSH_DOUBAO_KEY_FILE = savedKeyFile
   rmSync(dir, { recursive: true, force: true })
 })
 

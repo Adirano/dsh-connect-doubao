@@ -34,6 +34,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync,
 import { tmpdir, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 // The multi-account store (`./doubao-accounts.ts`) seals through this module,
 // and this module resolves the active account through it. The cycle is safe:
 // both sides only define functions at module scope and call each other at
@@ -314,12 +315,104 @@ function dpapiCallNative(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
  * over stdin and stdout and never touches disk.
  */
 function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
+  // Only Windows has DPAPI. Everywhere else (Linux — including headless web
+  // hosts — and macOS) credentials are sealed with a per-user local key:
+  // AES-256-GCM using a random 256-bit key kept in its own 0600 file under
+  // `~/.dsh`. This keeps the seal/unseal contract (the sealed blob alone does
+  // not expose the session) without shelling out to PowerShell.
+  if (process.platform !== 'win32') {
+    return mode === 'protect' ? sealWithLocalKey(blob) : unsealWithLocalKey(blob)
+  }
   try {
     return dpapiCallProtectedData(mode, blob)
   } catch (error: unknown) {
     if (error instanceof DpapiBlobRejectedError) throw error
     return dpapiCallNative(mode, blob)
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Non-Windows local sealing (Linux / macOS): AES-256-GCM + local key
+ * ------------------------------------------------------------------ */
+
+/**
+ * Magic prefix separating local-sealed blobs from DPAPI blobs. A file copied
+ * from a Windows install starts with DPAPI bytes, so unseal rejects it cleanly
+ * (the user is told to sign in again) instead of failing in an obscure way.
+ */
+const LOCAL_SEAL_MAGIC = Buffer.from('DSH-DBX1', 'ascii')
+const LOCAL_SEAL_IV_BYTES = 12
+const LOCAL_SEAL_TAG_BYTES = 16
+
+/** Where the local sealing key lives. `DSH_DOUBAO_KEY_FILE` overrides (tests). */
+export function localKeyPath(): string {
+  const override = process.env.DSH_DOUBAO_KEY_FILE
+  if (typeof override === 'string' && override.trim() !== '') return override
+  return join(homedir(), '.dsh', 'doubao-credentials.key')
+}
+
+/**
+ * Read the 256-bit local key, creating it on first use.
+ *
+ * Created with `flag: 'wx'` and mode 0600 so two processes starting together
+ * cannot overwrite each other's key (the loser reads the winner's file). A
+ * truncated or wrong-sized key is treated as an error rather than silently
+ * regenerated — regenerating would permanently orphan every existing sealed
+ * session.
+ */
+function localKey(create = true): Buffer {
+  const path = localKeyPath()
+  const readExisting = (): Buffer => {
+    const raw = readFileSync(path)
+    if (raw.length !== 32) throw new Error(`invalid local credential key at ${path}`)
+    return raw
+  }
+  try {
+    return readExisting()
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  // Unsealing with no key file cannot succeed; never mint a new key while
+  // trying to open an existing blob (it would just fail auth-GCM and churn
+  // the key the next save would use).
+  if (!create) throw new Error('local credential key is missing')
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const generated = randomBytes(32)
+  try {
+    writeFileSync(path, generated, { flag: 'wx', mode: 0o600 })
+    return generated
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return readExisting()
+    throw error
+  }
+}
+
+/** Seal a payload with the local AES-256-GCM key (non-Windows). */
+export function sealWithLocalKey(blob: Buffer): Buffer {
+  const key = localKey()
+  const iv = randomBytes(LOCAL_SEAL_IV_BYTES)
+  const cipher = createCipheriv('aes-256-gcm', key, iv)
+  const ciphertext = Buffer.concat([cipher.update(blob), cipher.final()])
+  const tag = cipher.getAuthTag()
+  return Buffer.concat([LOCAL_SEAL_MAGIC, iv, tag, ciphertext])
+}
+
+/** Unseal a local-key blob. Throws when tampered, truncated or keyed differently. */
+export function unsealWithLocalKey(sealed: Buffer): Buffer {
+  const header = LOCAL_SEAL_MAGIC.length + LOCAL_SEAL_IV_BYTES + LOCAL_SEAL_TAG_BYTES
+  if (sealed.length < header || !sealed.subarray(0, LOCAL_SEAL_MAGIC.length).equals(LOCAL_SEAL_MAGIC)) {
+    throw new Error('not a locally sealed credential blob')
+  }
+  const key = localKey(false)
+  const iv = sealed.subarray(LOCAL_SEAL_MAGIC.length, LOCAL_SEAL_MAGIC.length + LOCAL_SEAL_IV_BYTES)
+  const tag = sealed.subarray(
+    LOCAL_SEAL_MAGIC.length + LOCAL_SEAL_IV_BYTES,
+    LOCAL_SEAL_MAGIC.length + LOCAL_SEAL_IV_BYTES + LOCAL_SEAL_TAG_BYTES,
+  )
+  const ciphertext = sealed.subarray(header)
+  const decipher = createDecipheriv('aes-256-gcm', key, iv)
+  decipher.setAuthTag(tag)
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()])
 }
 
 /* ------------------------------------------------------------------ *

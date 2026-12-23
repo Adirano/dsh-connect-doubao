@@ -15,7 +15,14 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { browserProfileDir, findBrowser, openSocket, type SocketLike } from './doubao-auth-browser.ts'
+import {
+  browserLaunchFlags,
+  browserProfileDir,
+  findBrowser,
+  hasGraphicalDisplay,
+  openSocket,
+  type SocketLike,
+} from './doubao-auth-browser.ts'
 
 const DEFAULT_PORT = 9333
 const DEFAULT_TIMEOUT_MS = 120_000
@@ -189,14 +196,18 @@ async function ensureChatTarget(port: number): Promise<CdpTarget> {
 
   if (browserProcess === undefined) {
     const executable = findBrowser()
-    if (executable === undefined) throw new Error('找不到 Chrome 或 Edge，无法启动官方浏览器')
+    if (executable === undefined) throw new Error('找不到 Chrome / Edge / Chromium，无法启动官方浏览器')
+    if (!hasGraphicalDisplay()) {
+      throw new Error('当前 Linux 环境没有图形显示（DISPLAY / WAYLAND_DISPLAY 未设置），无法启动官方浏览器')
+    }
     browserProcess = spawn(executable, [
       `--remote-debugging-port=${port}`,
       `--user-data-dir=${browserProfileDir()}`,
       '--no-first-run',
       '--no-default-browser-check',
+      ...browserLaunchFlags(),
       CHAT_URL,
-    ], { stdio: 'ignore' })
+    ], { stdio: 'ignore', detached: process.platform !== 'win32' })
     // The browser is a shared user-facing service, not a reason the plugin CLI
     // or host must stay alive after its own work has finished.
     browserProcess.unref()

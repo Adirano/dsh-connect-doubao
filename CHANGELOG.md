@@ -4,6 +4,19 @@
 
 ---
 
+## 0.8.8 — 2026-12-23
+
+### 新增
+
+- **Linux 兼容**（可在 Linux 的 web DSH 上安装并真正使用）：
+  - **凭据密封跨平台**：Windows 继续使用当前用户 DPAPI；Linux / 非 Windows 改为 `AES-256-GCM`，256 位密钥自动生成并保存在 `~/.dsh/doubao-credentials.key`（权限 `0600`），密文格式带 `DSH-DBX1` 魔数并与 DPAPI 密文区分。密钥文件损坏时不会静默重建，避免掉已存会话；所有权重仅当前用户可读（安全性弱于 DPAPI）。账号列表与多账号密封同样生效。
+  - **Linux 浏览器探测**：`browserCandidates` / `findBrowser` 支持 `google-chrome(-stable)`、`chromium(-browser)`、`microsoft-edge(-stable)`、`/snap/bin/chromium`、`/opt/...` 与 `PATH`，并支持 `CHROME_PATH` / `BROWSER` 显式指定。
+  - **Linux 启动与进程回收**：浏览器以独立进程组（`detached`）启动，退出用进程组 `SIGTERM/SIGKILL` 清理（不再依赖 `taskkill`）；Linux 加 `--disable-dev-shm-usage`，root 或 `DSH_DOUBAO_NO_SANDBOX=1` 时加 `--no-sandbox`。覆盖扫码登录、Fingerprint 抓取、每日签到无头浏览器和官方页面中继。
+  - **Linux 显示检测**：交互式登录/抓取身份需要 `DISPLAY` 或 `WAYLAND_DISPLAY`，缺失时给出明确提示（无头服务器请配 X11 转发 / VNC / Xvfb）；每日签到用一次性无头浏览器，不依赖显示。
+  - **Profile 定位**：Linux 上没有豆包桌面客户端，`profileDir` / `DSH_DOUBAO_PROFILE` 显式配置仍然生效，自动探测仅限 Windows；缺失时模型目录回落静态列表/在线刷新、工作区用临时目录，不影响登录和对话。
+
+---
+
 ## 0.8.7 — 2026-12-23
 
 ### 修复 / 改进

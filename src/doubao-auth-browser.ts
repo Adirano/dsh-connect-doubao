@@ -33,7 +33,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
-import { dirname, join, win32 } from 'node:path'
+import { dirname, join, posix, win32 } from 'node:path'
 import { CORE_AUTH_COOKIE_NAMES, REQUIRED_COOKIE_NAMES } from './doubao-auth.ts'
 
 /** Domains whose cookies belong to Doubao (the passport jar spans several). */
@@ -91,8 +91,28 @@ interface CdpCookie {
   expires?: unknown
 }
 
-/** Candidate Chrome/Edge binary locations, covering both system and per-user installs. */
+/**
+ * Candidate Chrome/Edge binary locations, covering both system and per-user
+ * installs on Windows, plus Linux Chromium-family packages (system paths,
+ * snap/opt, PATH lookup and explicit `CHROME_PATH` / `BROWSER` overrides).
+ */
 export function browserCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (candidate: string, caseInsensitive: boolean): void => {
+    if (candidate.trim() === '') return
+    const key = caseInsensitive ? candidate.toLowerCase() : candidate
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(candidate)
+  }
+
+  // Explicit override for unusual installs (snap, Flatpak, custom prefix).
+  for (const explicit of [env.CHROME_PATH, env.BROWSER]) {
+    if (typeof explicit === 'string' && explicit.trim() !== '') push(explicit.trim(), false)
+  }
+
+  // Windows: system + per-user Chrome/Edge locations.
   const roots = [
     env.LOCALAPPDATA,
     env.ProgramFiles,
@@ -105,18 +125,72 @@ export function browserCandidates(env: NodeJS.ProcessEnv = process.env): string[
     ['Google', 'Chrome', 'Application', 'chrome.exe'],
     ['Microsoft', 'Edge', 'Application', 'msedge.exe'],
   ] as const
-  const seen = new Set<string>()
-  const out: string[] = []
   for (const root of roots) {
     for (const parts of suffixes) {
-      const candidate = win32.join(root, ...parts)
-      const key = candidate.toLowerCase()
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push(candidate)
+      push(win32.join(root, ...parts), true)
     }
   }
+
+  // Linux: Chromium-family binaries installed by distro packages or snap/opt.
+  const linuxNames = [
+    'google-chrome',
+    'google-chrome-stable',
+    'chromium',
+    'chromium-browser',
+    'microsoft-edge',
+    'microsoft-edge-stable',
+    'brave-browser',
+    'chrome',
+  ] as const
+  for (const dir of ['/usr/bin', '/usr/local/bin', '/snap/bin']) {
+    for (const name of linuxNames) push(posix.join(dir, name), false)
+  }
+  push('/opt/google/chrome/google-chrome', false)
+  push('/opt/microsoft/msedge/msedge', false)
+  // PATH lookup: only POSIX-looking entries, so a Windows PATH cannot smuggle
+  // forward-slash duplicates into the Windows candidate list.
+  for (const dir of (env.PATH ?? '').split(/[;:]/)) {
+    if (!dir.startsWith('/')) continue
+    for (const name of linuxNames) push(posix.join(dir, name), false)
+  }
   return out
+}
+
+/**
+ * Flags needed by a browser launched on Linux.
+ *
+ * `--disable-dev-shm-usage` avoids Chromium's tiny `/dev/shm` in containers.
+ * `--no-sandbox` is required when running as root (the common Docker/web-host
+ * case) and may be opted into explicitly with `DSH_DOUBAO_NO_SANDBOX=1` for
+ * environments where user namespaces are unavailable. Both use throwaway or
+ * dedicated plugin profiles; the interactive login browser is the only one a
+ * user can see and it only opens doubao.com.
+ */
+export function browserLaunchFlags(
+  platform: string = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  uid?: number,
+): string[] {
+  if (platform !== 'linux') return []
+  const flags = ['--disable-dev-shm-usage']
+  const effectiveUid = uid ?? (typeof process.getuid === 'function' ? process.getuid() : -1)
+  if (effectiveUid === 0 || env.DSH_DOUBAO_NO_SANDBOX === '1') flags.push('--no-sandbox')
+  return flags
+}
+
+/**
+ * Whether an interactive (headed) browser can open a visible window here.
+ * Windows/macOS always can; Linux needs an X11/Wayland display, unless the
+ * caller explicitly accepts a headless login (tests / automation).
+ */
+export function hasGraphicalDisplay(
+  platform: string = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (platform !== 'linux') return true
+  if (env.DSH_DOUBAO_ALLOW_HEADLESS_LOGIN === '1') return true
+  return (typeof env.DISPLAY === 'string' && env.DISPLAY !== '')
+    || (typeof env.WAYLAND_DISPLAY === 'string' && env.WAYLAND_DISPLAY !== '')
 }
 
 function registryBrowserLookup(): string | undefined {
@@ -333,6 +407,13 @@ function buildCookieHeader(pairs: Map<string, string>): string {
 /** Kill a spawned browser including its renderer children. */
 function terminate(child: ChildProcess): void {
   if (child.pid === undefined) return
+  if (process.platform !== 'win32') {
+    // Linux/macOS: the browser is spawned detached, so it is its own process
+    // group leader. Signal the whole group; fall back to the direct child.
+    try { process.kill(-child.pid, 'SIGTERM') } catch { try { child.kill('SIGTERM') } catch { /* gone already */ } }
+    try { process.kill(-child.pid, 'SIGKILL') } catch { try { child.kill('SIGKILL') } catch { /* gone already */ } }
+    return
+  }
   try {
     // Windows: `child.kill()` leaves the renderer/gpu children behind, which
     // keeps the user-data-dir locked and the next login fails to start.
@@ -355,7 +436,13 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
   if (exe === undefined) {
     return {
       ok: false,
-      reason: '没找到 Chrome 或 Edge。浏览器扫码登录需要一个 Chromium 内核的浏览器。',
+      reason: '没找到 Chrome / Edge / Chromium。浏览器扫码登录需要一个 Chromium 内核的浏览器。',
+    }
+  }
+  if (!hasGraphicalDisplay()) {
+    return {
+      ok: false,
+      reason: '当前 Linux 环境没有图形显示（DISPLAY / WAYLAND_DISPLAY 未设置），无法弹出扫码登录窗口。请在带桌面的会话里运行，或配置 X11 转发 / VNC / Xvfb 后重试。',
     }
   }
 
@@ -375,8 +462,9 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-features=Translate',
+    ...browserLaunchFlags(),
     LOGIN_URL,
-  ], { stdio: 'ignore', detached: false })
+  ], { stdio: 'ignore', detached: process.platform !== 'win32' })
   child.once('exit', () => { childExited = true })
   child.once('error', (error) => { spawnError = error; childExited = true })
 
@@ -773,7 +861,10 @@ export async function captureBrowserFingerprint(
   let wsUrl = await chatTarget(port)
   if (wsUrl === undefined) {
     const exe = findBrowser()
-    if (exe === undefined) return { ok: false, reason: '没找到 Chrome 或 Edge。' }
+    if (exe === undefined) return { ok: false, reason: '没找到 Chrome / Edge / Chromium。' }
+    if (!hasGraphicalDisplay()) {
+      return { ok: false, reason: '当前 Linux 环境没有图形显示（DISPLAY / WAYLAND_DISPLAY 未设置），无法打开官方页面抓取身份。' }
+    }
     const profile = browserProfileDir()
     mkdirSync(profile, { recursive: true })
     spawned = spawn(exe, [
@@ -781,8 +872,9 @@ export async function captureBrowserFingerprint(
       `--user-data-dir=${profile}`,
       '--no-first-run',
       '--no-default-browser-check',
+      ...browserLaunchFlags(),
       LOGIN_URL,
-    ], { stdio: 'ignore', detached: false })
+    ], { stdio: 'ignore', detached: process.platform !== 'win32' })
     say('已打开官方页面，正在读取它自己的请求身份…')
     wsUrl = await waitForChatTarget(port, Math.min(deadline, Date.now() + 20_000))
   } else {

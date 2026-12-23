@@ -161,11 +161,12 @@ describe('listDoubaoProfiles ordering', () => {
     expect(profiles[0]?.source).toBe('env')
   })
 
-  it('returns nothing on a non-Windows platform even with a valid override', () => {
+  it('honours an explicit override on non-Windows while skipping Windows auto-detection', () => {
     const chosen = makeProfile(join(root, 'unused'))
     expect(
       listDoubaoProfiles({ env: { [PROFILE_ENV]: chosen }, platform: 'linux' }),
-    ).toEqual([])
+    ).toEqual([{ dir: chosen, source: 'env' }])
+    expect(listDoubaoProfiles({ env: {}, platform: 'linux' })).toEqual([])
   })
 })
 

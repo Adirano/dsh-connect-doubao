@@ -26,7 +26,13 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { findBrowser, openSocket, readBrowserFingerprint, type SocketLike } from './doubao-auth-browser.ts'
+import {
+  browserLaunchFlags,
+  findBrowser,
+  openSocket,
+  readBrowserFingerprint,
+  type SocketLike,
+} from './doubao-auth-browser.ts'
 import {
   ensureAccounts,
   loadAccountCredentials,
@@ -281,6 +287,13 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function terminateBrowser(child: ChildProcess): void {
   if (child.pid === undefined) return
+  if (process.platform !== 'win32') {
+    // Detached on Linux/macOS: signal the browser's whole process group so
+    // renderer/GPU children do not hold the temporary profile open.
+    try { process.kill(-child.pid, 'SIGTERM') } catch { try { child.kill('SIGTERM') } catch { /* gone already */ } }
+    try { process.kill(-child.pid, 'SIGKILL') } catch { try { child.kill('SIGKILL') } catch { /* gone already */ } }
+    return
+  }
   try {
     spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
   } catch {
@@ -306,7 +319,7 @@ async function launchCheckinBrowser(options: {
 }): Promise<LaunchedBrowser> {
   options.signal.throwIfAborted()
   const executable = findBrowser()
-  if (executable === undefined) throw fail('BROWSER_NOT_FOUND', '未找到 Chrome 或 Edge，请安装浏览器后再签到。', 400)
+  if (executable === undefined) throw fail('BROWSER_NOT_FOUND', '未找到 Chrome / Edge / Chromium，请安装浏览器后再签到。', 400)
   mkdirSync(options.directory, { recursive: true })
   const profile = mkdtempSync(join(options.directory, 'checkin-browser-'))
   let child: ChildProcess | undefined
@@ -337,8 +350,9 @@ async function launchCheckinBrowser(options: {
       '--no-first-run',
       '--no-default-browser-check',
       '--disable-sync',
+      ...browserLaunchFlags(),
       'about:blank',
-    ], { stdio: 'ignore', windowsHide: true, detached: false, shell: false })
+    ], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32', shell: false })
     child.once('exit', () => { exited = true })
     child.once('error', () => { exited = true })
 
